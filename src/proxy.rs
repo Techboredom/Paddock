@@ -5,11 +5,12 @@ use std::time::{Duration, Instant};
 use axum::body::{Body, Bytes};
 use axum::extract::State;
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::json;
 use tokio::sync::{oneshot, OwnedSemaphorePermit};
 
+use crate::config::Backend;
 use crate::queue::{Job, ModelQueue, StreamingBody};
 use crate::state::{AppState, Metrics};
 
@@ -33,32 +34,39 @@ pub(crate) fn path_of(uri: &Uri) -> String {
         .unwrap_or_else(|| uri.path().to_string())
 }
 
+/// Headers describing the connection itself, not the payload. Neither
+/// request- nor response-side proxying may forward these: framing is
+/// re-computed by the client and the HTTP stack.
+fn is_hop_by_hop(key: &HeaderName) -> bool {
+    matches!(
+        key.as_str(),
+        "connection"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "upgrade"
+    )
+}
+
 /// Strips connection-specific headers before forwarding to the upstream.
+/// Host and content-length are re-set by the HTTP stack from the actual URL
+/// and body, never copied from the client.
 pub(crate) fn filter_headers(headers: &HeaderMap) -> HeaderMap {
     let mut forwarded = HeaderMap::new();
     for (key, value) in headers {
-        let connection_specific = matches!(
-            key.as_str(),
-            "connection"
-                | "keep-alive"
-                | "proxy-authenticate"
-                | "proxy-authorization"
-                | "te"
-                | "trailer"
-                | "transfer-encoding"
-                | "upgrade"
-                | "host"
-                | "content-length"
-        );
-        if !connection_specific {
-            forwarded.append(key, value.clone());
+        if is_hop_by_hop(key) || key == header::HOST || key == header::CONTENT_LENGTH {
+            continue;
         }
+        forwarded.append(key, value.clone());
     }
     forwarded
 }
 
-/// Inference endpoint handler: the request is queued per model and only
-/// forwarded to Ollama once a concurrency slot is free.
+/// Inference endpoint handler: the request is queued per (backend, model)
+/// and only forwarded to the resolved backend once a concurrency slot is free.
 pub async fn queued_inference(
     State(state): State<Arc<AppState>>,
     method: Method,
@@ -68,7 +76,25 @@ pub async fn queued_inference(
 ) -> Response {
     let path = path_of(&uri);
     let model = extract_model(&body);
-    let queue = state.queue_for(&model);
+    let Some(backend) = state.select_backend(&model) else {
+        tracing::warn!(model = %model, "no backend serves this model");
+        return unroutable_model_response(&model, &state);
+    };
+
+    // Native Ollama paths only exist on Ollama. vLLM and llama.cpp only
+    // expose the OpenAI-compatible API, so sending an Ollama-native request
+    // to them would fail upstream with a confusing error.
+    if !backend.native_paths && matches!(uri.path(), "/api/chat" | "/api/generate") {
+        tracing::warn!(
+            model = %model,
+            backend = %backend.name,
+            path = %uri.path(),
+            "endpoint not supported by routed backend"
+        );
+        return incompatible_endpoint_response(&model, &backend, uri.path());
+    }
+
+    let queue = state.queue_for(&backend, &model);
     state.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
 
     let (respond, response) = oneshot::channel();
@@ -76,6 +102,7 @@ pub async fn queued_inference(
         method,
         path,
         model: model.clone(),
+        backend: Arc::clone(&backend),
         headers: filter_headers(&headers),
         body,
         deadline: Instant::now() + state.wait_timeout,
@@ -86,7 +113,12 @@ pub async fn queued_inference(
     if !queue.try_push(job, state.max_queue_per_model) {
         state.metrics.rejected_total.fetch_add(1, Ordering::Relaxed);
         let depth = queue.depth();
-        tracing::warn!(model = %model, depth, "queue full; rejecting request");
+        tracing::warn!(
+            model = %model,
+            backend = %backend.name,
+            depth,
+            "queue full; rejecting request"
+        );
         return queue_full_response(&model, depth);
     }
     state.metrics.queued_total.fetch_add(1, Ordering::Relaxed);
@@ -97,8 +129,43 @@ pub async fn queued_inference(
     }
 }
 
+/// 400 for a request whose endpoint is not supported by the routed backend.
+fn incompatible_endpoint_response(model: &str, backend: &Backend, path: &str) -> Response {
+    error_json(
+        StatusCode::BAD_REQUEST,
+        format!(
+            "model '{model}' is routed to backend '{}', which only supports the OpenAI-compatible API ('/v1/chat/completions', '/v1/completions'); '{path}' is not supported there",
+            backend.name
+        ),
+    )
+}
+
+/// 400 for a request whose model is served by no configured backend.
+fn unroutable_model_response(model: &str, state: &AppState) -> Response {
+    let descriptions: Vec<String> = state
+        .all_backends()
+        .iter()
+        .map(|backend| {
+            if backend.catch_all {
+                format!("{} (catch-all)", backend.name)
+            } else {
+                format!("{} serves {}", backend.name, backend.models.join(", "))
+            }
+        })
+        .collect();
+    error_json(
+        StatusCode::BAD_REQUEST,
+        format!(
+            "model '{model}' is not served by any configured backend ({})",
+            descriptions.join("; ")
+        ),
+    )
+}
+
 /// Any other endpoint (e.g. `/api/tags`, `/api/pull`, `/api/show`): forwarded
-/// directly to the upstream without queueing.
+/// directly to the default (Ollama) backend without queueing. These endpoints
+/// are Ollama-specific, so when no Ollama backend is configured the request
+/// is refused with `503`.
 pub async fn passthrough(
     State(state): State<Arc<AppState>>,
     method: Method,
@@ -107,10 +174,17 @@ pub async fn passthrough(
     body: Bytes,
 ) -> Response {
     let path = path_of(&uri);
-    let url = format!("{}{}", state.base_url, path);
+    let Some(default) = state.default_backend.as_ref() else {
+        tracing::warn!(path = %path, "passthrough endpoint with no Ollama backend configured");
+        return error_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "non-inference endpoints are Ollama-specific and the Ollama backend is not configured (OLLAMA_URL is unset)",
+        );
+    };
+    let url = format!("{}{}", default.base_url, path);
 
     let mut request = state.upstream.request(method, &url);
-    for (key, value) in &headers {
+    for (key, value) in filter_headers(&headers).iter() {
         request = request.header(key, value);
     }
     if !body.is_empty() {
@@ -146,16 +220,19 @@ pub(crate) fn upstream_response(
     permits: (Option<OwnedSemaphorePermit>, Option<OwnedSemaphorePermit>),
 ) -> Response {
     let status = upstream.status();
-    let content_type = upstream
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("application/octet-stream")
-        .to_string();
 
     let mut builder = Response::builder().status(status);
-    if let Ok(content_type_value) = content_type.parse::<HeaderValue>() {
-        builder = builder.header(header::CONTENT_TYPE, content_type_value);
+    // Forward the upstream's response headers, minus hop-by-hop and
+    // length-specifying ones; the HTTP stack re-computes framing from the
+    // actual body.
+    for (key, value) in upstream.headers() {
+        if is_hop_by_hop(key) || key == header::HOST || key == header::CONTENT_LENGTH {
+            continue;
+        }
+        builder = builder.header(key, value);
+    }
+    if !upstream.headers().contains_key(header::CONTENT_TYPE) {
+        builder = builder.header(header::CONTENT_TYPE, "application/octet-stream");
     }
     for (name, value) in extra_headers {
         // Parsed defensively: untrusted input (e.g. a hostile `model` string)
@@ -218,24 +295,57 @@ fn error_json_body(message: impl Into<String>) -> String {
     serde_json::to_string(&json!({ "error": message })).expect("error payload always serializes")
 }
 
-/// Liveness of the proxy plus reachability of the upstream.
-pub async fn health(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
-    let probe = state
-        .upstream
-        .get(format!("{}/api/version", state.base_url))
-        .send();
-    let upstream_reachable = matches!(
-        tokio::time::timeout(Duration::from_secs(3), probe).await,
-        Ok(Ok(response)) if response.status().is_success()
-    );
+/// Liveness probe: always `200` while the proxy itself is serving.
+/// No upstream probe, so a dead Ollama never restarts the proxy.
+pub async fn health() -> Json<serde_json::Value> {
     Json(json!({
         "status": "ok",
         "version": env!("CARGO_PKG_VERSION"),
-        "upstream": {
-            "url": state.base_url,
-            "reachable": upstream_reachable,
-        }
     }))
+}
+
+/// Readiness probe. When the default (Ollama) backend is configured, readiness
+/// requires it to answer — the same contract as before Ollama became optional.
+/// Otherwise the proxy reports ready once any configured backend is reachable.
+/// The body always reports per-backend reachability.
+pub async fn ready(State(state): State<Arc<AppState>>) -> Response {
+    let mut report = serde_json::Map::new();
+    let mut any_reachable = false;
+    let mut default_ready: Option<bool> = None;
+    for backend in state.all_backends() {
+        let reachable = probe_backend(&state.upstream, &backend).await;
+        report.insert(
+            backend.name.clone(),
+            json!({ "url": backend.base_url, "reachable": reachable }),
+        );
+        if let Some(default) = &state.default_backend {
+            if Arc::ptr_eq(&backend, default) {
+                default_ready = Some(reachable);
+            }
+        }
+        any_reachable |= reachable;
+    }
+    let ready = default_ready.unwrap_or(any_reachable);
+    if ready {
+        Json(json!({ "status": "ready", "backends": report })).into_response()
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "status": "not_ready", "backends": report })),
+        )
+            .into_response()
+    }
+}
+
+/// Probes a single backend's readiness endpoint (bounded to 3 seconds).
+async fn probe_backend(client: &reqwest::Client, backend: &Backend) -> bool {
+    let probe = client
+        .get(format!("{}{}", backend.base_url, backend.probe_path))
+        .send();
+    matches!(
+        tokio::time::timeout(Duration::from_secs(3), probe).await,
+        Ok(Ok(response)) if response.status().is_success()
+    )
 }
 
 /// Prometheus-style metrics.
@@ -244,7 +354,7 @@ pub async fn metrics(State(state): State<Arc<AppState>>) -> Response {
 
     let m = &state.metrics;
     let model_stats = state.model_stats();
-    let waiting: usize = model_stats.iter().map(|(_, waiting, _)| *waiting).sum();
+    let waiting: usize = model_stats.iter().map(|(_, _, waiting, _)| *waiting).sum();
 
     let mut text = String::new();
     let _ = writeln!(
@@ -315,25 +425,27 @@ pub async fn metrics(State(state): State<Arc<AppState>>) -> Response {
     let _ = writeln!(text, "paddock_waiting_requests {waiting}");
     let _ = writeln!(
         text,
-        "# HELP paddock_queue_depth Requests waiting per model."
+        "# HELP paddock_queue_depth Requests waiting per (backend, model)."
     );
     let _ = writeln!(text, "# TYPE paddock_queue_depth gauge");
-    for (model, waiting, _) in &model_stats {
+    for (backend, model, waiting, _) in &model_stats {
         let _ = writeln!(
             text,
-            "paddock_queue_depth{{model=\"{}\"}} {waiting}",
+            "paddock_queue_depth{{backend=\"{}\",model=\"{}\"}} {waiting}",
+            escape_label(backend),
             escape_label(model)
         );
     }
     let _ = writeln!(
         text,
-        "# HELP paddock_model_active_requests Requests currently being served per model (streaming included)."
+        "# HELP paddock_model_active_requests Requests currently being served per (backend, model) (streaming included)."
     );
     let _ = writeln!(text, "# TYPE paddock_model_active_requests gauge");
-    for (model, _, active) in &model_stats {
+    for (backend, model, _, active) in &model_stats {
         let _ = writeln!(
             text,
-            "paddock_model_active_requests{{model=\"{}\"}} {active}",
+            "paddock_model_active_requests{{backend=\"{}\",model=\"{}\"}} {active}",
+            escape_label(backend),
             escape_label(model)
         );
     }
@@ -348,25 +460,49 @@ pub async fn metrics(State(state): State<Arc<AppState>>) -> Response {
 }
 
 fn escape_label(value: &str) -> String {
-    value.replace('\\', "\\\\").replace('"', "\\\"")
+    value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
 }
 
 /// Service description / landing page.
 pub async fn root(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
+    let backends: serde_json::Map<String, serde_json::Value> = state
+        .all_backends()
+        .iter()
+        .map(|backend| {
+            (
+                backend.name.clone(),
+                json!({
+                    "url": backend.base_url,
+                    "catch_all": backend.catch_all,
+                    "native_paths": backend.native_paths,
+                    "models": backend.models,
+                }),
+            )
+        })
+        .collect();
+    let direct_proxy = if state.default_backend.is_some() {
+        "anything else (e.g. GET /api/tags, POST /api/pull) — forwarded to the default (Ollama) backend".to_string()
+    } else {
+        "no Ollama backend configured — non-inference endpoints return 503".to_string()
+    };
     Json(json!({
         "service": "paddock",
         "version": env!("CARGO_PKG_VERSION"),
-        "description": "Request-queueing reverse proxy for Ollama",
-        "upstream": state.base_url,
+        "description": "Request-queueing reverse proxy for Ollama, vLLM and llama.cpp",
+        "backends": backends,
         "endpoints": {
             "queued inference": [
-                "POST /api/chat",
-                "POST /api/generate",
+                "POST /api/chat (Ollama only)",
+                "POST /api/generate (Ollama only)",
                 "POST /v1/chat/completions",
                 "POST /v1/completions"
             ],
-            "direct proxy": "anything else (e.g. GET /api/tags, POST /api/pull)",
-            "health": "GET /health",
+            "direct proxy": direct_proxy,
+            "health": "GET /health (liveness)",
+            "ready": "GET /ready (readiness)",
             "metrics": "GET /metrics"
         }
     }))
@@ -407,6 +543,13 @@ mod tests {
         assert!(!forwarded.contains_key("transfer-encoding"));
         assert!(forwarded.contains_key("authorization"));
         assert!(forwarded.contains_key("accept"));
+    }
+
+    #[test]
+    fn escape_label_escapes_newlines() {
+        assert_eq!(escape_label("a\nb"), "a\\nb");
+        assert_eq!(escape_label("a\\b"), "a\\\\b");
+        assert_eq!(escape_label("a\"b"), "a\\\"b");
     }
 
     #[test]

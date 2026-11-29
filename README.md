@@ -1,10 +1,12 @@
 # Paddock
 
-A request-queueing reverse proxy for [Ollama](https://ollama.com), written in Rust.
+A request-queueing reverse proxy for LLM servers — [Ollama](https://ollama.com),
+[vLLM](https://vllm.ai), and [llama.cpp](https://github.com/ggml-org/llama.cpp) —
+written in Rust.
 
-When coding agents (or any client) fire multiple LLM requests at Ollama simultaneously,
+When coding agents (or any client) fire multiple LLM requests at a model server simultaneously,
 the server can get overwhelmed: duplicated model contexts in memory, scheduler thrash,
-timeouts, or outright OOM. Paddock sits in front of Ollama and turns those chaotic
+timeouts, or outright OOM. Paddock sits in front of the server and turns those chaotic
 bursts into a predictable, bounded queue.
 
 ## How it works
@@ -12,20 +14,85 @@ bursts into a predictable, bounded queue.
 Every inference request (`POST /api/chat`, `POST /api/generate`,
 `POST /v1/chat/completions`, `POST /v1/completions`) is:
 
-1. **Classified by model** — the `model` field of the JSON body picks the queue.
+1. **Classified by model** — the `model` field of the JSON body picks the queue
+   (and the backend it is routed to).
 2. **Admitted only if the queue has room** — otherwise it gets a fast `503` with
    `Retry-After` (backpressure instead of unbounded pile-up).
-3. **Served FIFO, one at a time per model** (or `PADDOK_MODEL_CONCURRENCY` at a time).
-4. **Capped globally** — at most `PADDOK_GLOBAL_CONCURRENCY` requests are in flight
-   to Ollama across all models.
+3. **Served FIFO, one at a time per (backend, model)** (or `PADDOCK_MODEL_CONCURRENCY` at a time).
+4. **Capped globally** — at most `PADDOCK_GLOBAL_CONCURRENCY` requests are in flight
+   across all backends.
 5. **Deadline-checked** — a request that waits in the queue longer than
-   `PADDOK_QUEUE_WAIT_TIMEOUT_SECS` is rejected with `504`, so agents fail fast
+   `PADDOCK_QUEUE_WAIT_TIMEOUT_SECS` is rejected with `504`, so agents fail fast
    instead of hanging.
 
 Concurrency slots are held until the response stream has actually been delivered to the
-client (or the client disconnects), so the proxy's accounting matches what Ollama is
-doing server-side. All other endpoints (model listing, pull, show, …) are proxied
-directly without queueing. Payloads pass through unmodified.
+client (or the client disconnects), so the proxy's accounting matches what the server
+is doing server-side. All other endpoints (model listing, pull, show, …) are proxied
+directly without queueing — to the default (Ollama) backend, which is optional.
+Payloads pass through unmodified.
+
+## Backends
+
+Paddock can serve requests across multiple model servers:
+
+| Endpoint | Ollama (default) | vLLM | llama.cpp |
+| --- | --- | --- | --- |
+| `POST /api/chat` | ✓ | ✗ (`400`) | ✗ (`400`) |
+| `POST /api/generate` | ✓ | ✗ (`400`) | ✗ (`400`) |
+| `POST /v1/chat/completions` | ✓ | ✓ | ✓ |
+| `POST /v1/completions` | ✓ | ✓ | ✓ |
+
+Routing is by the `model` field of the JSON body:
+
+- If the model is listed for a named backend (`PADDOCK_VLLM_MODELS` /
+  `PADDOCK_CPP_MODELS`, comma-separated), the request is routed to that backend.
+- Otherwise it falls back to the default Ollama backend (`OLLAMA_URL`) — **if Ollama is
+  configured**. Ollama is optional: when `OLLAMA_URL` is unset, there is no catch-all,
+  and requests for unlisted models are rejected with `400`.
+
+vLLM and llama.cpp only expose the OpenAI-compatible API, so native Ollama paths
+(`/api/chat`, `/api/generate`) are rejected with `400` for models routed to them.
+OpenAI-compatible endpoints work on every backend.
+
+Non-inference endpoints (`/api/tags`, `/api/pull`, `/api/show`, …) are Ollama-specific:
+they forward to the Ollama backend, and return `503` when Ollama is not configured.
+
+Each backend gets its own FIFO queue per model (keyed by backend+model), with one
+global concurrency cap across all backends. Backend-specific health is reported on
+`GET /ready`.
+
+A half-configured backend — URL without models, models without URL, a model claimed
+by two backends, or a URL that is not http(s) — is a startup error, not a silent
+misroute. With no backends configured at all, startup also fails fast.
+
+### Example: Ollama + vLLM + llama.cpp
+
+```bash
+export OLLAMA_URL=http://127.0.0.1:11434
+export PADDOCK_VLLM_URL=http://127.0.0.1:8000
+export PADDOCK_VLLM_MODELS=qwen-32b,deepseek-v3
+export PADDOCK_CPP_URL=http://127.0.0.1:8080
+export PADDOCK_CPP_MODELS=llama-70b
+
+cargo run
+# => requests with model=qwen-32b or deepseek-v3 go to vLLM,
+#    requests with model=llama-70b go to llama.cpp,
+#    everything else goes to Ollama
+```
+
+Note that the examples use the OpenAI-compatible API; native Ollama paths (`/api/chat`)
+only work for Ollama-routed models.
+
+### Example: vLLM-only (no Ollama)
+
+```bash
+export PADDOCK_VLLM_URL=http://127.0.0.1:8000
+export PADDOCK_VLLM_MODELS=qwen-32b,deepseek-v3
+
+cargo run
+# => requests with model=qwen-32b or deepseek-v3 go to vLLM,
+#    requests for anything else are rejected with 400
+```
 
 ## Quick start
 
@@ -33,7 +100,8 @@ directly without queueing. Payloads pass through unmodified.
 
 ```bash
 cargo run
-# => listening on 0.0.0.0:8080, proxying to http://127.0.0.1:11434
+# => listening on 0.0.0.0:8080
+#    (Ollama is optional; without it, models must be listed for a named backend)
 ```
 
 Point your client at the proxy:
@@ -77,18 +145,31 @@ Everything is configured via environment variables:
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `PADDOK_LISTEN` | `0.0.0.0:8080` | Address the proxy binds to. |
-| `OLLAMA_URL` | `http://127.0.0.1:11434` | Base URL of the Ollama instance. |
-| `PADDOK_GLOBAL_CONCURRENCY` | `4` | Max requests in flight to Ollama across all models. |
-| `PADDOK_MODEL_CONCURRENCY` | `1` | Max concurrent requests per model; the rest wait FIFO. |
-| `PADDOK_MAX_QUEUE_PER_MODEL` | `32` | Queue depth per model before `503` backpressure. |
-| `PADDOK_QUEUE_WAIT_TIMEOUT_SECS` | `120` | Max time a request may wait in the queue before `504`. |
-| `PADDOK_UPSTREAM_TIMEOUT_SECS` | `600` | Hard deadline for a single upstream request. |
+| `PADDOCK_LISTEN` | `0.0.0.0:8080` | Address the proxy binds to. |
+| `OLLAMA_URL` | unset | Base URL of the default (Ollama) catch-all backend (optional). |
+| `PADDOCK_VLLM_URL` | unset | Base URL of the vLLM backend (optional). |
+| `PADDOCK_VLLM_MODELS` | unset | Comma-separated vLLM models to route to this backend. |
+| `PADDOCK_CPP_URL` | unset | Base URL of the llama.cpp backend (optional). |
+| `PADDOCK_CPP_MODELS` | unset | Comma-separated llama.cpp models to route to this backend. |
+| `PADDOCK_GLOBAL_CONCURRENCY` | `4` | Max requests in flight across all backends. |
+| `PADDOCK_MODEL_CONCURRENCY` | `1` | Max concurrent requests per model; the rest wait FIFO. |
+| `PADDOCK_MAX_QUEUE_PER_MODEL` | `32` | Queue depth per (backend, model) before `503` backpressure. |
+| `PADDOCK_QUEUE_WAIT_TIMEOUT_SECS` | `120` | Max time a request may wait in the queue before `504`. |
+| `PADDOCK_UPSTREAM_TIMEOUT_SECS` | `600` | Hard deadline for a single backend request. |
 | `RUST_LOG` | `info,paddock=debug` | Log filter (e.g. `debug`, `paddock=trace`). |
+
+The legacy `PADDOK_*` spellings are still honored (with a warning logged) for
+backwards compatibility; prefer the `PADDOCK_*` names. `PADDOCK_UPSTREAM_TIMEOUT_SECS`
+bounds the whole upstream request, including the streaming body — long-running
+`stream: true` generations are cut off at that limit.
 
 ## Observability
 
-- `GET /health` — liveness plus upstream reachability.
+- `GET /health` — liveness probe; always `200` while the proxy is serving,
+  with no upstream probe. Safe for frequent use.
+- `GET /ready` — readiness probe; `200` once the default (Ollama) backend answers,
+  otherwise `503`. When no Ollama backend is configured, `200` once **any**
+  configured backend answers. The body reports per-backend `reachable` flags.
 - `GET /metrics` — Prometheus text format:
 
   ```text
@@ -99,8 +180,8 @@ Everything is configured via environment variables:
   paddock_upstream_errors_total 0
   paddock_active_requests 2
   paddock_waiting_requests 1
-  paddock_queue_depth{model="llama3"} 1
-  paddock_model_active_requests{model="llama3"} 1
+  paddock_queue_depth{backend="ollama",model="llama3"} 1
+  paddock_model_active_requests{backend="ollama",model="llama3"} 1
   ```
 
 - Every queued response carries `X-Paddock-Queue-Wait-Ms` (how long it waited) and
@@ -114,20 +195,23 @@ Everything is configured via environment variables:
 | --- | --- |
 | Model queue full | `503` + `Retry-After: 2` + JSON error |
 | Queue wait timeout | `504` + JSON error |
+| Endpoint not supported by the routed backend (e.g. Ollama-native path to vLLM) | `400` + JSON error |
+| Model not served by any configured backend (no Ollama catch-all, model unlisted) | `400` + JSON error |
+| Non-inference endpoint with no Ollama backend configured | `503` + JSON error |
 | Upstream unreachable / error | `502` + JSON error |
-| Ollama's own error (e.g. model not found) | passed through with Ollama's status and body |
+| Backend's own error (e.g. model not found) | passed through with the backend's status and body |
 
 ## Tuning for agents
 
 - **One model, chatty agent** — the defaults are right: strict per-model FIFO keeps
   Ollama from duplicating context for the same model.
-- **Multiple models in parallel** — raise `PADDOK_GLOBAL_CONCURRENCY` to the number
+- **Multiple models in parallel** — raise `PADDOCK_GLOBAL_CONCURRENCY` to the number
   of models you expect to hit at once; Ollama can hold several models in memory
   concurrently (watch `keep_alive` and RAM).
-- **Long generations + impatient clients** — raise `PADDOK_QUEUE_WAIT_TIMEOUT_SECS`
+- **Long generations + impatient clients** — raise `PADDOCK_QUEUE_WAIT_TIMEOUT_SECS`
   so queued requests are not rejected while a long stream is in flight, and raise
-  `PADDOK_MAX_QUEUE_PER_MODEL` to absorb deeper bursts.
-- **Want some per-model parallelism** — set `PADDOK_MODEL_CONCURRENCY=2` if your
+  `PADDOCK_MAX_QUEUE_PER_MODEL` to absorb deeper bursts.
+- **Want some per-model parallelism** — set `PADDOCK_MODEL_CONCURRENCY=2` if your
   GPU/VRAM can handle two streams of the same model at once.
 
 ## Development
@@ -145,8 +229,12 @@ The integration tests in `tests/queueing.rs` spin up a mock Ollama and assert:
 
 ## Limitations
 
-- The upstream is reached over plain HTTP (no TLS to Ollama). Fine for local/LAN use;
-  put Paddock behind a TLS-terminating proxy if you expose it further.
+- Named backends are explicit: a model must be listed for a backend to be routed
+  there, or it goes to the default Ollama backend. Non-inference endpoints
+  (`/api/tags`, `/api/pull`, …) are Ollama-specific and always forward to the
+  default backend; when no Ollama backend is configured they return `503`.
+- All backends are reached over plain HTTP (no TLS). Fine for local/LAN use; put
+  Paddock behind a TLS-terminating proxy if you expose it further.
 - Request bodies are buffered in memory (bounded to 64 MB) — inference payloads are
   small JSON, so this is not an issue in practice.
 - Queues are in-memory: restarting Paddock drops waiting requests.

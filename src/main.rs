@@ -15,10 +15,12 @@ async fn main() -> Result<()> {
         )
         .init();
 
-    let cfg = Config::from_env();
+    let cfg = Config::from_env().context("invalid configuration")?;
     tracing::info!(
         listen = %cfg.listen,
-        upstream = %cfg.upstream_url,
+        ollama_url = ?cfg.upstream_url,
+        vllm_url = ?cfg.vllm_url,
+        cpp_url = ?cfg.cpp_url,
         global_concurrency = cfg.global_concurrency,
         model_concurrency = cfg.model_concurrency,
         max_queue_per_model = cfg.max_queue_per_model,

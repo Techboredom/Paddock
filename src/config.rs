@@ -1,92 +1,394 @@
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::time::Duration;
+
+use anyhow::{bail, Result};
 
 /// Runtime configuration, read from environment variables.
 #[derive(Clone, Debug)]
 pub struct Config {
     /// Address the proxy binds to (`host:port`).
     pub listen: String,
-    /// Base URL of the Ollama instance (trailing slash is stripped).
-    pub upstream_url: String,
-    /// Maximum number of requests in flight to Ollama across all models.
+    /// Base URL of the default (Ollama) backend (trailing slash stripped).
+    /// `None` means no Ollama backend is configured.
+    pub upstream_url: Option<String>,
+    /// Optional vLLM base URL (trailing slash stripped).
+    pub vllm_url: Option<String>,
+    /// Models served by vLLM (exact match).
+    pub vllm_models: Vec<String>,
+    /// Optional llama.cpp base URL (trailing slash stripped).
+    pub cpp_url: Option<String>,
+    /// Models served by llama.cpp (exact match).
+    pub cpp_models: Vec<String>,
+    /// Maximum number of requests in flight to all backends combined.
     pub global_concurrency: usize,
     /// Maximum number of concurrent requests per model; extras wait in a FIFO queue.
     pub model_concurrency: usize,
-    /// Maximum number of waiting requests per model before new ones are rejected (503).
+    /// Maximum number of waiting requests per (backend, model) before new ones are rejected (503).
     pub max_queue_per_model: usize,
     /// Maximum time a request may wait in the queue before being rejected (504).
     pub wait_timeout: Duration,
-    /// Hard deadline for a single request against the upstream.
+    /// Hard deadline for a single request against a backend.
     pub upstream_timeout: Duration,
+}
+
+/// A model server Paddock can queue jobs against.
+#[derive(Clone, Debug)]
+pub struct Backend {
+    /// Short name used in routing, logs, and metrics (e.g. "ollama", "vllm").
+    pub name: String,
+    /// Base URL of the server (trailing slash stripped).
+    pub base_url: String,
+    /// Models served by this backend (exact match). Empty for the default
+    /// (catch-all) backend, which serves everything not explicitly routed
+    /// elsewhere.
+    pub models: Vec<String>,
+    /// Whether this backend catches models not explicitly listed for named
+    /// backends (the default Ollama backend).
+    pub catch_all: bool,
+    /// Whether the server supports Ollama's native paths (`/api/chat`,
+    /// `/api/generate`). vLLM and llama.cpp only expose the
+    /// OpenAI-compatible API.
+    pub native_paths: bool,
+    /// Path probed for readiness.
+    pub probe_path: &'static str,
 }
 
 impl Config {
     /// Reads the configuration from the environment, falling back to defaults.
-    pub fn from_env() -> Self {
-        Self {
-            listen: env_str("PADDOK_LISTEN", "0.0.0.0:8080"),
-            upstream_url: env_str("OLLAMA_URL", "http://127.0.0.1:11434")
-                .trim_end_matches('/')
-                .to_string(),
-            global_concurrency: env_usize("PADDOK_GLOBAL_CONCURRENCY", 4),
-            model_concurrency: env_usize("PADDOK_MODEL_CONCURRENCY", 1),
-            max_queue_per_model: env_usize("PADDOK_MAX_QUEUE_PER_MODEL", 32),
-            wait_timeout: env_secs("PADDOK_QUEUE_WAIT_TIMEOUT_SECS", 120),
-            upstream_timeout: env_secs("PADDOK_UPSTREAM_TIMEOUT_SECS", 600),
+    ///
+    /// Canonical variable names use the `PADDOCK_*` prefix; the legacy
+    /// `PADDOK_*` spellings are still honored (with a warning) for
+    /// backwards compatibility. Configuration problems are reported as errors
+    /// rather than silently misrouting requests.
+    pub fn from_env() -> Result<Self> {
+        let cfg = Self {
+            listen: env_str("PADDOCK_LISTEN", Some("PADDOK_LISTEN"), "0.0.0.0:8080"),
+            upstream_url: env_opt_str("OLLAMA_URL", None)
+                .map(|url| url.trim_end_matches('/').to_string()),
+            vllm_url: env_opt_str("PADDOCK_VLLM_URL", Some("PADDOK_VLLM_URL"))
+                .map(|url| url.trim_end_matches('/').to_string()),
+            vllm_models: env_models("PADDOCK_VLLM_MODELS", Some("PADDOK_VLLM_MODELS")),
+            cpp_url: env_opt_str("PADDOCK_CPP_URL", Some("PADDOK_CPP_URL"))
+                .map(|url| url.trim_end_matches('/').to_string()),
+            cpp_models: env_models("PADDOCK_CPP_MODELS", Some("PADDOK_CPP_MODELS")),
+            global_concurrency: env_usize(
+                "PADDOCK_GLOBAL_CONCURRENCY",
+                Some("PADDOK_GLOBAL_CONCURRENCY"),
+                4,
+            ),
+            model_concurrency: env_usize(
+                "PADDOCK_MODEL_CONCURRENCY",
+                Some("PADDOK_MODEL_CONCURRENCY"),
+                1,
+            ),
+            max_queue_per_model: env_usize(
+                "PADDOCK_MAX_QUEUE_PER_MODEL",
+                Some("PADDOK_MAX_QUEUE_PER_MODEL"),
+                32,
+            ),
+            wait_timeout: env_secs(
+                "PADDOCK_QUEUE_WAIT_TIMEOUT_SECS",
+                Some("PADDOK_QUEUE_WAIT_TIMEOUT_SECS"),
+                120,
+            ),
+            upstream_timeout: env_secs(
+                "PADDOCK_UPSTREAM_TIMEOUT_SECS",
+                Some("PADDOK_UPSTREAM_TIMEOUT_SECS"),
+                600,
+            ),
+        };
+        validate_backend_config(&cfg)?;
+        Ok(cfg)
+    }
+}
+
+fn read_non_empty(key: &str) -> Option<String> {
+    match env::var(key) {
+        Ok(value) if !value.trim().is_empty() => Some(value),
+        _ => None,
+    }
+}
+
+/// Reads an optional string env var, preferring the canonical name over the
+/// legacy one. Returns `None` when neither is set (or both are empty).
+fn env_opt_str(key: &str, legacy: Option<&str>) -> Option<String> {
+    if let Some(value) = read_non_empty(key) {
+        return Some(value);
+    }
+    if let Some(legacy_key) = legacy {
+        if let Some(value) = read_non_empty(legacy_key) {
+            tracing::warn!(
+                key = legacy_key,
+                "using deprecated `PADDOK_*` environment variable; rename to `{}`",
+                key
+            );
+            return Some(value);
         }
     }
+    None
 }
 
-fn env_str(key: &str, default: &str) -> String {
-    env::var(key).unwrap_or_else(|_| default.to_string())
+/// Reads a string env var, preferring the canonical name over the legacy one.
+/// An absent or empty value falls back to the default.
+fn env_str(key: &str, legacy: Option<&str>, default: &str) -> String {
+    env_opt_str(key, legacy).unwrap_or_else(|| default.to_string())
 }
 
-fn env_usize(key: &str, default: usize) -> usize {
-    match env::var(key).ok().and_then(|raw| raw.parse::<usize>().ok()) {
-        Some(value) => value.max(1),
-        None => default,
+/// Reads a comma-separated list env var (e.g. backend model names), trimming
+/// entries and dropping duplicates and blanks.
+fn env_models(key: &str, legacy: Option<&str>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    env_opt_str(key, legacy)
+        .map(|raw| {
+            raw.split(',')
+                .map(|entry| entry.trim().to_string())
+                .filter(|entry| !entry.is_empty())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|entry| seen.insert(entry.clone()))
+        .collect()
+}
+
+/// Reads a usize env var; absent/unparseable values fall back to the default,
+/// and values below 1 are clamped to 1.
+fn env_usize(key: &str, legacy: Option<&str>, default: usize) -> usize {
+    env_str(key, legacy, "")
+        .parse::<usize>()
+        .ok()
+        .map(|value| value.max(1))
+        .unwrap_or(default)
+}
+
+/// Reads a seconds env var; absent/unparseable values fall back to the default,
+/// and values below 1 are clamped to 1.
+fn env_secs(key: &str, legacy: Option<&str>, default: u64) -> Duration {
+    env_str(key, legacy, "")
+        .parse::<u64>()
+        .ok()
+        .map(|value| value.max(1))
+        .map(Duration::from_secs)
+        .unwrap_or(Duration::from_secs(default))
+}
+
+/// Validates the optional named backends in `cfg`.
+///
+/// Named backends are explicit routing targets, so a half-configured backend
+/// (URL without models, models without URL, or a model claimed by two
+/// backends) is a startup error instead of a silent misroute.
+pub(crate) fn validate_backend_config(cfg: &Config) -> Result<()> {
+    if let Some(url) = &cfg.upstream_url {
+        if !is_http_url(url) {
+            bail!("OLLAMA_URL must be an http(s) URL, got {url:?}");
+        }
     }
+
+    let mut claimed_by: HashMap<String, &str> = HashMap::new();
+    let mut has_backend = cfg.upstream_url.is_some();
+    for (url, models, name, flag_prefix) in [
+        (&cfg.vllm_url, &cfg.vllm_models, "vllm", "PADDOCK_VLLM"),
+        (&cfg.cpp_url, &cfg.cpp_models, "llama.cpp", "PADDOCK_CPP"),
+    ] {
+        match url {
+            Some(url) => {
+                has_backend = true;
+                if models.is_empty() {
+                    bail!("{flag_prefix}_MODELS is required when {flag_prefix}_URL is set");
+                }
+                if !is_http_url(url) {
+                    bail!("{flag_prefix}_URL must be an http(s) URL, got {url:?}");
+                }
+            }
+            None => {
+                if !models.is_empty() {
+                    bail!("{flag_prefix}_URL is required when {flag_prefix}_MODELS is set");
+                }
+            }
+        }
+        for model in models {
+            if let Some(other) = claimed_by.insert(model.clone(), name) {
+                bail!("model '{model}' is listed for both '{other}' and '{name}'");
+            }
+        }
+    }
+
+    if !has_backend {
+        bail!(
+            "no backends configured: set OLLAMA_URL (default Ollama catch-all) and/or PADDOCK_VLLM_URL/PADDOCK_CPP_URL (with matching *_MODELS)"
+        );
+    }
+
+    Ok(())
 }
 
-fn env_secs(key: &str, default: u64) -> Duration {
-    let secs = match env::var(key).ok().and_then(|raw| raw.parse::<u64>().ok()) {
-        Some(value) => value.max(1),
-        None => default,
-    };
-    Duration::from_secs(secs)
+fn is_http_url(url: &str) -> bool {
+    url.starts_with("http://") || url.starts_with("https://")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn base_config() -> Config {
+        Config {
+            listen: "127.0.0.1:0".into(),
+            upstream_url: Some("http://127.0.0.1:11434".into()),
+            vllm_url: None,
+            vllm_models: Vec::new(),
+            cpp_url: None,
+            cpp_models: Vec::new(),
+            global_concurrency: 4,
+            model_concurrency: 1,
+            max_queue_per_model: 32,
+            wait_timeout: Duration::from_secs(120),
+            upstream_timeout: Duration::from_secs(600),
+        }
+    }
+
     #[test]
     fn env_helpers_parse_and_clamp() {
-        std::env::remove_var("PADDOK_UNIT_TEST_USIZE");
-        assert_eq!(env_usize("PADDOK_UNIT_TEST_USIZE", 7), 7);
+        std::env::remove_var("PADDOCK_UNIT_TEST_USIZE");
+        assert_eq!(env_usize("PADDOCK_UNIT_TEST_USIZE", None, 7), 7);
 
-        std::env::set_var("PADDOK_UNIT_TEST_USIZE", "0");
-        assert_eq!(env_usize("PADDOK_UNIT_TEST_USIZE", 7), 1);
+        std::env::set_var("PADDOCK_UNIT_TEST_USIZE", "0");
+        assert_eq!(env_usize("PADDOCK_UNIT_TEST_USIZE", None, 7), 1);
 
-        std::env::set_var("PADDOK_UNIT_TEST_USIZE", "not-a-number");
-        assert_eq!(env_usize("PADDOK_UNIT_TEST_USIZE", 7), 7);
+        std::env::set_var("PADDOCK_UNIT_TEST_USIZE", "not-a-number");
+        assert_eq!(env_usize("PADDOCK_UNIT_TEST_USIZE", None, 7), 7);
 
-        std::env::remove_var("PADDOK_UNIT_TEST_SECS");
+        std::env::remove_var("PADDOCK_UNIT_TEST_SECS");
         assert_eq!(
-            env_secs("PADDOK_UNIT_TEST_SECS", 30),
+            env_secs("PADDOCK_UNIT_TEST_SECS", None, 30),
             Duration::from_secs(30)
         );
 
-        std::env::set_var("PADDOK_UNIT_TEST_SECS", "10");
+        std::env::set_var("PADDOCK_UNIT_TEST_SECS", "10");
         assert_eq!(
-            env_secs("PADDOK_UNIT_TEST_SECS", 30),
+            env_secs("PADDOCK_UNIT_TEST_SECS", None, 30),
             Duration::from_secs(10)
         );
 
-        std::env::remove_var("PADDOK_UNIT_TEST_STR");
-        assert_eq!(env_str("PADDOK_UNIT_TEST_STR", "d"), "d");
-        std::env::set_var("PADDOK_UNIT_TEST_STR", "x");
-        assert_eq!(env_str("PADDOK_UNIT_TEST_STR", "d"), "x");
-        std::env::remove_var("PADDOK_UNIT_TEST_STR");
+        std::env::remove_var("PADDOCK_UNIT_TEST_STR");
+        assert_eq!(env_str("PADDOCK_UNIT_TEST_STR", None, "d"), "d");
+        std::env::set_var("PADDOCK_UNIT_TEST_STR", "x");
+        assert_eq!(env_str("PADDOCK_UNIT_TEST_STR", None, "d"), "x");
+        std::env::remove_var("PADDOCK_UNIT_TEST_STR");
+    }
+
+    #[test]
+    fn empty_env_value_is_treated_as_unset() {
+        std::env::set_var("PADDOCK_UNIT_TEST_EMPTY", "");
+        assert_eq!(env_str("PADDOCK_UNIT_TEST_EMPTY", None, "d"), "d");
+        std::env::remove_var("PADDOCK_UNIT_TEST_EMPTY");
+    }
+
+    #[test]
+    fn legacy_env_var_is_still_honored() {
+        std::env::remove_var("PADDOCK_UNIT_TEST_LEGACY");
+        std::env::remove_var("PADDOK_UNIT_TEST_LEGACY");
+        std::env::set_var("PADDOK_UNIT_TEST_LEGACY", "legacy-value");
+        assert_eq!(
+            env_str(
+                "PADDOCK_UNIT_TEST_LEGACY",
+                Some("PADDOK_UNIT_TEST_LEGACY"),
+                "default"
+            ),
+            "legacy-value"
+        );
+        // The canonical name wins when both are set.
+        std::env::set_var("PADDOCK_UNIT_TEST_LEGACY", "canonical-value");
+        assert_eq!(
+            env_str(
+                "PADDOCK_UNIT_TEST_LEGACY",
+                Some("PADDOK_UNIT_TEST_LEGACY"),
+                "default"
+            ),
+            "canonical-value"
+        );
+        std::env::remove_var("PADDOCK_UNIT_TEST_LEGACY");
+        std::env::remove_var("PADDOK_UNIT_TEST_LEGACY");
+    }
+
+    #[test]
+    fn models_env_var_parses_and_dedupes() {
+        std::env::remove_var("PADDOCK_UNIT_TEST_MODELS");
+        assert_eq!(
+            env_models("PADDOCK_UNIT_TEST_MODELS", None),
+            Vec::<String>::new()
+        );
+
+        std::env::set_var("PADDOCK_UNIT_TEST_MODELS", " a , b,a,, c ");
+        assert_eq!(
+            env_models("PADDOCK_UNIT_TEST_MODELS", None),
+            vec!["a".to_string(), "b".to_string(), "c".to_string()]
+        );
+        std::env::remove_var("PADDOCK_UNIT_TEST_MODELS");
+    }
+
+    #[test]
+    fn validation_accepts_default_only() {
+        assert!(validate_backend_config(&base_config()).is_ok());
+    }
+
+    #[test]
+    fn validation_accepts_named_backend() {
+        let mut cfg = base_config();
+        cfg.vllm_url = Some("http://127.0.0.1:8000".into());
+        cfg.vllm_models = vec!["qwen-32b".into()];
+        assert!(validate_backend_config(&cfg).is_ok());
+    }
+
+    #[test]
+    fn validation_rejects_url_without_models() {
+        let mut cfg = base_config();
+        cfg.vllm_url = Some("http://127.0.0.1:8000".into());
+        assert!(validate_backend_config(&cfg).is_err());
+    }
+
+    #[test]
+    fn validation_rejects_models_without_url() {
+        let mut cfg = base_config();
+        cfg.cpp_models = vec!["llama3".into()];
+        assert!(validate_backend_config(&cfg).is_err());
+    }
+
+    #[test]
+    fn validation_rejects_overlapping_models() {
+        let mut cfg = base_config();
+        cfg.vllm_url = Some("http://127.0.0.1:8000".into());
+        cfg.vllm_models = vec!["qwen-32b".into()];
+        cfg.cpp_url = Some("http://127.0.0.1:8080".into());
+        cfg.cpp_models = vec!["qwen-32b".into()];
+        assert!(validate_backend_config(&cfg).is_err());
+    }
+
+    #[test]
+    fn validation_rejects_non_http_urls() {
+        let mut cfg = base_config();
+        cfg.upstream_url = Some("127.0.0.1:11434".into());
+        assert!(validate_backend_config(&cfg).is_err());
+
+        let mut cfg = base_config();
+        cfg.vllm_url = Some("vllm:8000".into());
+        cfg.vllm_models = vec!["qwen-32b".into()];
+        assert!(validate_backend_config(&cfg).is_err());
+    }
+
+    #[test]
+    fn validation_rejects_no_backends_at_all() {
+        let mut cfg = base_config();
+        cfg.upstream_url = None;
+        assert!(validate_backend_config(&cfg).is_err());
+    }
+
+    #[test]
+    fn validation_accepts_ollama_only_deployment_without_named_backends() {
+        let mut cfg = base_config();
+        cfg.upstream_url = None;
+        cfg.vllm_url = Some("http://127.0.0.1:8000".into());
+        cfg.vllm_models = vec!["qwen-32b".into()];
+        assert!(validate_backend_config(&cfg).is_ok());
     }
 }

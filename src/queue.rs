@@ -11,6 +11,7 @@ use axum::response::Response;
 use futures_core::stream::Stream;
 use tokio::sync::{oneshot, Notify, OwnedSemaphorePermit, Semaphore};
 
+use crate::config::Backend;
 use crate::state::{AppState, Metrics};
 
 /// A single inference request waiting (or about to be forwarded) for a slot.
@@ -20,6 +21,8 @@ pub struct Job {
     pub path: String,
     /// Model the request targets (from the JSON body); used as the queue key.
     pub model: String,
+    /// Backend the request is routed to.
+    pub backend: Arc<Backend>,
     pub headers: HeaderMap,
     pub body: Bytes,
     /// Absolute deadline after which the request must be rejected instead of served.
@@ -29,9 +32,11 @@ pub struct Job {
     pub respond: oneshot::Sender<Response>,
 }
 
-/// FIFO queue for a single model with a bounded in-flight count.
+/// FIFO queue for a single (backend, model) pair with a bounded in-flight count.
 pub struct ModelQueue {
     pub name: String,
+    /// Backend this queue belongs to (e.g. "ollama", "vllm", "llama.cpp").
+    pub backend: String,
     queue: Mutex<VecDeque<Job>>,
     notified: Notify,
     sem: Arc<Semaphore>,
@@ -42,9 +47,10 @@ pub struct ModelQueue {
 }
 
 impl ModelQueue {
-    pub fn new(name: String, concurrency: usize) -> Self {
+    pub fn new(name: String, backend: String, concurrency: usize) -> Self {
         Self {
             name,
+            backend,
             queue: Mutex::new(VecDeque::new()),
             notified: Notify::new(),
             sem: Arc::new(Semaphore::new(concurrency.max(1))),
@@ -191,7 +197,7 @@ async fn forward(
     global: OwnedSemaphorePermit,
     model: OwnedSemaphorePermit,
 ) {
-    let url = format!("{}{}", state.base_url, job.path);
+    let url = format!("{}{}", job.backend.base_url, job.path);
     let mut request = state.upstream.request(job.method, &url);
     for (key, value) in &job.headers {
         request = request.header(key, value);
@@ -303,12 +309,24 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
+    fn test_backend() -> Arc<Backend> {
+        Arc::new(Backend {
+            name: "ollama".into(),
+            base_url: "http://127.0.0.1:11434".into(),
+            models: Vec::new(),
+            catch_all: true,
+            native_paths: true,
+            probe_path: "/api/version",
+        })
+    }
+
     fn test_job() -> Job {
         let (respond, _response) = oneshot::channel();
         Job {
             method: Method::POST,
             path: "/api/chat".into(),
             model: "test".into(),
+            backend: test_backend(),
             headers: HeaderMap::new(),
             body: Bytes::new(),
             deadline: Instant::now() + Duration::from_secs(30),
@@ -319,7 +337,7 @@ mod tests {
 
     #[test]
     fn try_push_respects_max_depth() {
-        let queue = ModelQueue::new("test".into(), 1);
+        let queue = ModelQueue::new("test".into(), "ollama".into(), 1);
         assert!(queue.try_push(test_job(), 2));
         assert!(queue.try_push(test_job(), 2));
         assert!(!queue.try_push(test_job(), 2));

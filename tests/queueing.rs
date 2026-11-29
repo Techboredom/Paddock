@@ -56,7 +56,11 @@ async fn spawn_mock(
 fn test_config(addr: SocketAddr, global: usize, model: usize, max_queue: usize) -> Config {
     Config {
         listen: "127.0.0.1:0".into(),
-        upstream_url: format!("http://{addr}"),
+        upstream_url: Some(format!("http://{addr}")),
+        vllm_url: None,
+        vllm_models: Vec::new(),
+        cpp_url: None,
+        cpp_models: Vec::new(),
         global_concurrency: global,
         model_concurrency: model,
         max_queue_per_model: max_queue,

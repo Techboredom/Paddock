@@ -12,7 +12,7 @@ COPY src ./src
 # Cache the cargo registry and build artifacts across builds.
 RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo \
     --mount=type=cache,id=cargo-target,target=/app/target \
-    cargo build --release
+    cargo build --release --locked
 
 # ---- runtime ----------------------------------------------------------------
 FROM debian:bookworm-slim
@@ -23,12 +23,13 @@ RUN apt-get update \
 
 COPY --from=builder /app/target/release/paddock /usr/local/bin/paddock
 
-# OLLAMA_URL must point at the Ollama host as seen *from this container*:
+# OLLAMA_URL is optional: omit it to run vLLM/llama.cpp-only. When set, it must
+# point at the Ollama host as seen *from this container*:
 #   - separate docker network:  http://<ollama-host>:11434
 #   - macOS/Windows:            http://host.docker.internal:11434
 #   - --network host (Linux):   http://127.0.0.1:11434
 ENV OLLAMA_URL=http://127.0.0.1:11434 \
-    PADDOK_LISTEN=0.0.0.0:8080
+    PADDOCK_LISTEN=0.0.0.0:8080
 
 EXPOSE 8080
 

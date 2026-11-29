@@ -10,10 +10,15 @@ services:
       #   - macOS/Windows:           http://host.docker.internal:11434
       #   - host networking:         http://127.0.0.1:11434
       OLLAMA_URL: http://host.docker.internal:11434
-      # PADDOK_GLOBAL_CONCURRENCY: "4"
-      # PADDOK_MODEL_CONCURRENCY: "1"
-      # PADDOK_MAX_QUEUE_PER_MODEL: "32"
-      # PADDOK_QUEUE_WAIT_TIMEOUT_SECS: "120"
+      # PADDOCK_GLOBAL_CONCURRENCY: "4"
+      # PADDOCK_MODEL_CONCURRENCY: "1"
+      # PADDOCK_MAX_QUEUE_PER_MODEL: "32"
+      # PADDOCK_QUEUE_WAIT_TIMEOUT_SECS: "120"
+      # Named backends (optional — Ollama is no longer required):
+      # PADDOCK_VLLM_URL: http://host.docker.internal:8000
+      # PADDOCK_VLLM_MODELS: "qwen-32b,deepseek-v3"
+      # PADDOCK_CPP_URL: http://host.docker.internal:8080
+      # PADDOCK_CPP_MODELS: "llama-70b"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     restart: unless-stopped

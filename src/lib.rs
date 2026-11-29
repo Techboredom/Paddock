@@ -1,9 +1,9 @@
-//! Paddock: a request-queueing reverse proxy for Ollama.
+//! Paddock: a request-queueing reverse proxy for Ollama, vLLM and llama.cpp.
 //!
-//! When agents fire several LLM requests at Ollama at once, the server can
-//! get overwhelmed: duplicate model contexts in memory, scheduler thrash,
-//! request timeouts, or outright OOM. Paddock sits in front of Ollama and
-//! turns those chaotic bursts into a predictable, bounded queue:
+//! When agents fire several LLM requests at a model server at once, the
+//! server can get overwhelmed: duplicate model contexts in memory, scheduler
+//! thrash, request timeouts, or outright OOM. Paddock sits in front of the
+//! server and turns those chaotic bursts into a predictable, bounded queue:
 //!
 //! * **Per-model FIFO queues** — requests for the same model are served in
 //!   order, one at a time by default (configurable).
@@ -16,9 +16,15 @@
 //! * **Streaming-safe accounting** — concurrency slots are held until the
 //!   response stream is actually delivered (or the client disconnects).
 //!
-//! All inference endpoints (`/api/chat`, `/api/generate`,
-//! `/v1/chat/completions`, `/v1/completions`) are queued. Everything else is
-//! proxied straight through to the upstream.
+//! Inference endpoints (`/api/chat`, `/api/generate`, `/v1/chat/completions`,
+//! `/v1/completions`) are queued. Each request is routed by its `model`
+//! field to the backend that serves it (vLLM and llama.cpp are supported in
+//! addition to Ollama; Ollama is optional — it is the catch-all backend when
+//! configured, otherwise models must be explicitly listed for a named backend).
+//! Everything else is proxied straight through to the default (Ollama) backend.
+//! `/health` is an always-200 liveness probe; `/ready` reports per-backend
+//! reachability (503 until the default backend answers, or until any backend
+//! answers when no default is configured).
 
 pub mod config;
 pub mod proxy;
@@ -40,6 +46,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/", get(proxy::root))
         .route("/health", get(proxy::health))
+        .route("/ready", get(proxy::ready))
         .route("/metrics", get(proxy::metrics))
         .route("/api/chat", post(proxy::queued_inference))
         .route("/api/generate", post(proxy::queued_inference))

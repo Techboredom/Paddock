@@ -3,8 +3,9 @@ name = "paddock"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.75"
-description = "A request-queueing reverse proxy for Ollama that smooths out bursts of concurrent LLM requests"
+description = "A request-queueing reverse proxy for Ollama, vLLM and llama.cpp that smooths out bursts of concurrent LLM requests"
 license = "MIT"
+readme = "README.md"
 
 [lib]
 name = "paddock"
