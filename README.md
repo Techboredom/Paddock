@@ -184,6 +184,25 @@ bounds the whole upstream request, including the streaming body — long-running
   paddock_model_active_requests{backend="ollama",model="llama3"} 1
   ```
 
+- `GET /dashboard` — a self-contained web UI (no external assets): queue status
+  (waiting / active / enqueued / served / cancelled), recent wait times
+  (avg / max), per-model token usage (prompt / completion), and a live list of
+  waiting jobs with a per-job Cancel button. Auto-refreshes every 2 seconds.
+  JSON API (consumed by the UI, handy for scripts):
+
+  | Endpoint | Description |
+  | --- | --- |
+  | `GET /dashboard/api/queues` | Per-queue stats + totals (waiting, active, enqueued, served, cancelled, avg/max wait). |
+  | `GET /dashboard/api/jobs` | The currently waiting jobs (id, backend, model, age, deadline remaining). |
+  | `DELETE /dashboard/api/jobs/{id}` | Cancels a waiting job. The waiting client sees `410` and the queue records the cancellation. Jobs already in flight cannot be cancelled (`404`). |
+  | `GET /dashboard/api/usage` | Token counts from queued responses: totals and per-(backend, model) prompt/completion/total tokens. |
+
+  Token usage is decoded from the response bodies — Ollama's `eval_count` /
+  `prompt_eval_count` (native) and OpenAI's `usage.prompt_tokens` /
+  `completion_tokens` (both streaming and non-streaming). Streaming OpenAI
+  responses only report usage when the client sends
+  `stream_options: {include_usage: true}`; anything else is recorded as unknown.
+
 - Every queued response carries `X-Paddock-Queue-Wait-Ms` (how long it waited) and
   `X-Paddock-Model`.
 - Structured `tracing` logs: dispatcher lifecycle, queue-full rejections, wait
@@ -195,6 +214,7 @@ bounds the whole upstream request, including the streaming body — long-running
 | --- | --- |
 | Model queue full | `503` + `Retry-After: 2` + JSON error |
 | Queue wait timeout | `504` + JSON error |
+| Job cancelled by an admin (dashboard) | `410` + JSON error |
 | Endpoint not supported by the routed backend (e.g. Ollama-native path to vLLM) | `400` + JSON error |
 | Model not served by any configured backend (no Ollama catch-all, model unlisted) | `400` + JSON error |
 | Non-inference endpoint with no Ollama backend configured | `503` + JSON error |

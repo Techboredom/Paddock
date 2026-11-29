@@ -1,15 +1,39 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, AtomicUsize};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use reqwest::Client;
 use tokio::sync::Semaphore;
 
 use crate::config::{Backend, Config};
-use crate::queue::{spawn_dispatcher, ModelQueue};
+use crate::queue::{spawn_dispatcher, ModelQueue, SharedResponse};
 
-/// Process-wide counters powering the `/metrics` endpoint.
+/// A job that has been accepted into the queue but has not yet been
+/// forwarded to a backend. Tracked in the `AppState::pending` registry so the
+/// dashboard can list and cancel such jobs.
+#[derive(Debug, Clone)]
+pub(crate) struct PendingJob {
+    pub backend: String,
+    pub model: String,
+    pub enqueued_at: Instant,
+    pub deadline: Instant,
+    pub respond: SharedResponse,
+    pub(crate) queue: Arc<ModelQueue>,
+}
+
+/// Token usage totals for one (backend, model) pair.
+#[derive(Debug, Clone, Default)]
+pub struct TokenTotals {
+    /// Prompt tokens (input).
+    pub prompt: u64,
+    /// Completion tokens (output).
+    pub completion: u64,
+    /// Responses counted.
+    pub requests: u64,
+}
+
+/// Process-wide counters powering the `/metrics` endpoint and the dashboard.
 #[derive(Debug)]
 pub struct Metrics {
     pub requests_total: AtomicU64,
@@ -18,6 +42,45 @@ pub struct Metrics {
     pub queue_timeouts_total: AtomicU64,
     pub upstream_errors_total: AtomicU64,
     pub active: AtomicUsize,
+    /// Prompt tokens observed in queued (inference) responses.
+    pub prompt_tokens_total: AtomicU64,
+    /// Completion tokens observed in queued (inference) responses.
+    pub completion_tokens_total: AtomicU64,
+    /// Per-(backend, model) token totals, used by the dashboard.
+    per_model_tokens: Mutex<HashMap<(String, String), TokenTotals>>,
+}
+
+impl Metrics {
+    /// Records the token usage of one queued response.
+    pub fn record_tokens(&self, backend: &str, model: &str, prompt: u64, completion: u64) {
+        self.prompt_tokens_total.fetch_add(prompt, Ordering::SeqCst);
+        self.completion_tokens_total
+            .fetch_add(completion, Ordering::SeqCst);
+        let mut per = self
+            .per_model_tokens
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = per
+            .entry((backend.to_string(), model.to_string()))
+            .or_default();
+        entry.prompt += prompt;
+        entry.completion += completion;
+        entry.requests += 1;
+    }
+
+    /// `(prompt_total, completion_total, per-(backend, model) totals)`.
+    pub fn token_snapshot(&self) -> (u64, u64, Vec<(String, String, TokenTotals)>) {
+        let prompt = self.prompt_tokens_total.load(Ordering::SeqCst);
+        let completion = self.completion_tokens_total.load(Ordering::SeqCst);
+        let per = self
+            .per_model_tokens
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .map(|((backend, model), totals)| (backend.clone(), model.clone(), totals.clone()))
+            .collect();
+        (prompt, completion, per)
+    }
 }
 
 impl Default for Metrics {
@@ -29,6 +92,9 @@ impl Default for Metrics {
             queue_timeouts_total: AtomicU64::new(0),
             upstream_errors_total: AtomicU64::new(0),
             active: AtomicUsize::new(0),
+            prompt_tokens_total: AtomicU64::new(0),
+            completion_tokens_total: AtomicU64::new(0),
+            per_model_tokens: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -47,6 +113,11 @@ pub struct AppState {
     pub max_queue_per_model: usize,
     pub wait_timeout: Duration,
     pub metrics: Arc<Metrics>,
+    /// Monotonic id source for jobs (unique for the life of the process).
+    pub next_job_id: AtomicU64,
+    /// Accepted jobs that are not yet forwarded (waiting in a queue or in a
+    /// dispatcher). Backs the dashboard's job listing and cancellation.
+    pending: Mutex<HashMap<u64, PendingJob>>,
     models: Mutex<HashMap<String, Arc<ModelQueue>>>,
 }
 
@@ -99,6 +170,8 @@ impl AppState {
             max_queue_per_model: cfg.max_queue_per_model.max(1),
             wait_timeout: cfg.wait_timeout,
             metrics: Arc::new(Metrics::default()),
+            next_job_id: AtomicU64::new(1),
+            pending: Mutex::new(HashMap::new()),
             models: Mutex::new(HashMap::new()),
         }
     }
@@ -147,6 +220,74 @@ impl AppState {
         spawn_dispatcher(Arc::clone(self), Arc::clone(&queue));
         models.insert(key, Arc::clone(&queue));
         queue
+    }
+
+    /// Removes a waiting job by id: the job leaves the FIFO queue if it is
+    /// queued, and leaves the pending registry if it is waiting for slots.
+    /// Returns the job's pending entry so the caller can answer the waiting
+    /// client. Returns `None` when no such waiting job exists (unknown id, or
+    /// already forwarded).
+    pub(crate) fn remove_waiting_job(&self, id: u64) -> Option<PendingJob> {
+        // If the job is still waiting in a FIFO, remove it. The counter on
+        // the queue is handled below (exactly once).
+        for queue in self.all_queues() {
+            if queue.remove_waiting_job(id).is_some() {
+                break;
+            }
+        }
+        let pending = self.take_pending(id)?;
+        pending.queue.record_cancelled();
+        Some(pending)
+    }
+
+    /// Registers a job as still waiting (deque or dispatcher). Call before
+    /// the job is visible to the dispatcher.
+    pub(crate) fn register_pending(&self, id: u64, job: PendingJob) {
+        self.pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(id, job);
+    }
+
+    /// Removes and returns a pending entry, or `None` when the job is no
+    /// longer listed as waiting.
+    pub(crate) fn take_pending(&self, id: u64) -> Option<PendingJob> {
+        self.pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&id)
+    }
+
+    /// Non-destructive check used by the dispatcher to detect cancellations
+    /// that happened while the job sat in the deque.
+    pub(crate) fn has_pending(&self, id: u64) -> bool {
+        self.pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains_key(&id)
+    }
+
+    /// Snapshot of every waiting job (deque + dispatcher), oldest first.
+    pub(crate) fn pending_jobs(&self) -> Vec<(u64, PendingJob)> {
+        let mut jobs: Vec<(u64, PendingJob)> = self
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .map(|(id, job)| (*id, job.clone()))
+            .collect();
+        jobs.sort_by_key(|(a_id, _)| *a_id);
+        jobs
+    }
+
+    /// Every queue currently tracked, default (Ollama) models first.
+    pub fn all_queues(&self) -> Vec<Arc<ModelQueue>> {
+        self.models
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+            .cloned()
+            .collect()
     }
 
     /// Snapshot of `(backend, model, waiting, active)` for every queue seen

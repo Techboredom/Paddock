@@ -8,7 +8,7 @@ use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode,
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::json;
-use tokio::sync::{oneshot, OwnedSemaphorePermit};
+use tokio::sync::OwnedSemaphorePermit;
 
 use crate::config::Backend;
 use crate::queue::{Job, ModelQueue, StreamingBody};
@@ -97,8 +97,9 @@ pub async fn queued_inference(
     let queue = state.queue_for(&backend, &model);
     state.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
 
-    let (respond, response) = oneshot::channel();
+    let respond = crate::queue::SharedResponse::new();
     let job = Job {
+        id: state.next_job_id.fetch_add(1, Ordering::SeqCst),
         method,
         path,
         model: model.clone(),
@@ -107,10 +108,27 @@ pub async fn queued_inference(
         body,
         deadline: Instant::now() + state.wait_timeout,
         enqueued_at: Instant::now(),
-        respond,
+        respond: respond.clone(),
     };
 
+    // Register the job as pending before it can be seen by the dispatcher,
+    // so the dashboard can list and cancel it.
+    let job_id = job.id;
+    state.register_pending(
+        job.id,
+        crate::state::PendingJob {
+            backend: backend.name.clone(),
+            model: model.clone(),
+            enqueued_at: job.enqueued_at,
+            deadline: job.deadline,
+            respond: respond.clone(),
+            queue: Arc::clone(&queue),
+        },
+    );
+
     if !queue.try_push(job, state.max_queue_per_model) {
+        // Queue is full: unregister the orphan entry.
+        state.take_pending(job_id);
         state.metrics.rejected_total.fetch_add(1, Ordering::Relaxed);
         let depth = queue.depth();
         tracing::warn!(
@@ -123,10 +141,7 @@ pub async fn queued_inference(
     }
     state.metrics.queued_total.fetch_add(1, Ordering::Relaxed);
 
-    match response.await {
-        Ok(response) => response,
-        Err(_) => internal_error_response("queue dispatcher closed unexpectedly"),
-    }
+    respond.wait().await
 }
 
 /// 400 for a request whose endpoint is not supported by the routed backend.
@@ -278,11 +293,7 @@ pub(crate) fn upstream_error_response(err: &reqwest::Error) -> Response {
     )
 }
 
-pub(crate) fn internal_error_response(message: &str) -> Response {
-    error_json(StatusCode::INTERNAL_SERVER_ERROR, message)
-}
-
-fn error_json(status: StatusCode, message: impl Into<String>) -> Response {
+pub(crate) fn error_json(status: StatusCode, message: impl Into<String>) -> Response {
     Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "application/json")
@@ -503,7 +514,8 @@ pub async fn root(State(state): State<Arc<AppState>>) -> Json<serde_json::Value>
             "direct proxy": direct_proxy,
             "health": "GET /health (liveness)",
             "ready": "GET /ready (readiness)",
-            "metrics": "GET /metrics"
+            "metrics": "GET /metrics",
+            "dashboard": "GET /dashboard (HTML UI + JSON API for queues, wait times, token usage, job cancellation)"
         }
     }))
 }

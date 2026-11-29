@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Instant;
@@ -9,13 +9,113 @@ use axum::body::Bytes;
 use axum::http::{HeaderMap, Method};
 use axum::response::Response;
 use futures_core::stream::Stream;
-use tokio::sync::{oneshot, Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
 use crate::config::Backend;
 use crate::state::{AppState, Metrics};
 
+/// How many recent wait times are kept per queue for dashboard stats.
+const MAX_RECENT_WAITS: usize = 100;
+
+/// Shared completion slot for a job's response.
+///
+/// Whoever resolves the job — the dispatcher (forwarded), the wait-timeout
+/// rejection, the upstream error path, or an administrator cancelling the job
+/// — completes the slot. The request handler awaits it. The first completion
+/// wins; later attempts are ignored. `Clone` so the job (in the queue) and the
+/// waiting-job registry (in `AppState`) can share the same slot.
+#[derive(Clone)]
+pub(crate) struct SharedResponse {
+    inner: Arc<SharedResponseInner>,
+}
+
+struct SharedResponseInner {
+    state: Mutex<SharedState>,
+    notify: Notify,
+}
+
+impl std::fmt::Debug for SharedResponseInner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharedResponseInner")
+            .field("state", &"<pending>")
+            .finish()
+    }
+}
+
+enum SharedState {
+    Pending,
+    Completed(Response),
+}
+
+impl std::fmt::Debug for SharedState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SharedState::Pending => f.write_str("Pending"),
+            SharedState::Completed(_) => f.write_str("Completed"),
+        }
+    }
+}
+
+impl std::fmt::Debug for SharedResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharedResponse").finish()
+    }
+}
+
+impl SharedResponse {
+    pub(crate) fn new() -> Self {
+        Self {
+            inner: Arc::new(SharedResponseInner {
+                state: Mutex::new(SharedState::Pending),
+                notify: Notify::new(),
+            }),
+        }
+    }
+
+    /// Completes the slot with a response. No-op if the slot is already
+    /// completed (the first completion wins).
+    pub(crate) fn complete(&self, response: Response) {
+        let mut guard = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if matches!(*guard, SharedState::Pending) {
+            *guard = SharedState::Completed(response);
+            self.inner.notify.notify_waiters();
+        }
+    }
+
+    /// Awaits the response, taking it. The slot always completes: whoever
+    /// resolves the job sends a response exactly once. The slot has a single
+    /// waiter (the request handler).
+    pub(crate) async fn wait(self) -> Response {
+        loop {
+            let notified = self.inner.notify.notified();
+            {
+                let mut guard = self
+                    .inner
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let SharedState::Completed(_) = &*guard {
+                    if let SharedState::Completed(response) =
+                        std::mem::replace(&mut *guard, SharedState::Pending)
+                    {
+                        return response;
+                    }
+                }
+            }
+            notified.await;
+        }
+    }
+}
+
 /// A single inference request waiting (or about to be forwarded) for a slot.
+#[derive(Debug)]
 pub struct Job {
+    /// Unique job id (stable for the life of the process).
+    pub id: u64,
     pub method: Method,
     /// Request path including any query string, e.g. `/api/chat`.
     pub path: String,
@@ -29,10 +129,29 @@ pub struct Job {
     pub deadline: Instant,
     /// When the request was accepted into the queue.
     pub enqueued_at: Instant,
-    pub respond: oneshot::Sender<Response>,
+    pub(crate) respond: SharedResponse,
+}
+
+/// Snapshot of a queue's stats: live counters plus recent wait-time
+/// statistics over the last `MAX_RECENT_WAITS` dispatches.
+#[derive(Debug, Clone)]
+pub struct QueueStats {
+    pub backend: String,
+    pub model: String,
+    pub waiting: usize,
+    pub active: usize,
+    pub enqueued: u64,
+    pub served: u64,
+    pub cancelled: u64,
+    /// Average wait in milliseconds across the recent wait-time buffer.
+    pub avg_wait_ms: f64,
+    pub max_wait_ms: u128,
+    pub waits: usize,
+    pub total_wait_ms: u128,
 }
 
 /// FIFO queue for a single (backend, model) pair with a bounded in-flight count.
+#[derive(Debug)]
 pub struct ModelQueue {
     pub name: String,
     /// Backend this queue belongs to (e.g. "ollama", "vllm", "llama.cpp").
@@ -44,6 +163,14 @@ pub struct ModelQueue {
     depth: AtomicUsize,
     /// Jobs currently being served upstream (response stream not yet complete).
     active: AtomicUsize,
+    /// Jobs accepted into the queue since startup.
+    enqueued: AtomicU64,
+    /// Jobs forwarded to a backend since startup.
+    served: AtomicU64,
+    /// Jobs removed from the queue by an administrator since startup.
+    cancelled: AtomicU64,
+    /// Ring buffer of recent wait times (milliseconds), bounded.
+    waits: Mutex<VecDeque<u128>>,
 }
 
 impl ModelQueue {
@@ -56,6 +183,10 @@ impl ModelQueue {
             sem: Arc::new(Semaphore::new(concurrency.max(1))),
             depth: AtomicUsize::new(0),
             active: AtomicUsize::new(0),
+            enqueued: AtomicU64::new(0),
+            served: AtomicU64::new(0),
+            cancelled: AtomicU64::new(0),
+            waits: Mutex::new(VecDeque::new()),
         }
     }
 
@@ -71,6 +202,7 @@ impl ModelQueue {
             }
             queue.push_back(job);
         }
+        self.enqueued.fetch_add(1, Ordering::SeqCst);
         self.depth.fetch_add(1, Ordering::SeqCst);
         self.notified.notify_one();
         true
@@ -82,6 +214,66 @@ impl ModelQueue {
 
     pub fn active(&self) -> usize {
         self.active.load(Ordering::SeqCst)
+    }
+
+    /// Records a successfully dispatched job's wait time.
+    pub fn record_wait_and_served(&self, wait_ms: u128) {
+        self.served.fetch_add(1, Ordering::SeqCst);
+        let mut waits = self
+            .waits
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        waits.push_back(wait_ms);
+        if waits.len() > MAX_RECENT_WAITS {
+            waits.pop_front();
+        }
+    }
+
+    /// Removes a waiting job by id from the FIFO, returning it.
+    /// Returns `None` if the job is not waiting in the FIFO. The caller is
+    /// responsible for reconciling the stats (depth, cancelled).
+    pub fn remove_waiting_job(&self, id: u64) -> Option<Job> {
+        let mut queue = self
+            .queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let position = queue.iter().position(|job| job.id == id)?;
+        let job = queue.remove(position)?;
+        self.depth.fetch_sub(1, Ordering::SeqCst);
+        Some(job)
+    }
+
+    /// Records one administrator cancellation in the queue's counters.
+    pub fn record_cancelled(&self) {
+        self.cancelled.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Aggregates the live counters and recent wait-time statistics.
+    pub fn stats(&self) -> QueueStats {
+        let waits = self
+            .waits
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let waits_count = waits.len();
+        let total_wait_ms: u128 = waits.iter().sum();
+        let max_wait_ms = waits.iter().cloned().max().unwrap_or(0);
+        QueueStats {
+            backend: self.backend.clone(),
+            model: self.name.clone(),
+            waiting: self.depth(),
+            active: self.active(),
+            enqueued: self.enqueued.load(Ordering::SeqCst),
+            served: self.served.load(Ordering::SeqCst),
+            cancelled: self.cancelled.load(Ordering::SeqCst),
+            avg_wait_ms: if waits_count == 0 {
+                0.0
+            } else {
+                total_wait_ms as f64 / waits_count as f64
+            },
+            max_wait_ms,
+            waits: waits_count,
+            total_wait_ms,
+        }
     }
 }
 
@@ -117,6 +309,14 @@ pub fn spawn_dispatcher(state: Arc<AppState>, queue: Arc<ModelQueue>) {
             };
             queue.depth.fetch_sub(1, Ordering::SeqCst);
 
+            // Jobs sit in the FIFO queue while the admin can cancel them;
+            // if the entry is already gone the job was cancelled while it
+            // waited in the queue — drop it immediately.
+            if !state.has_pending(job.id) {
+                tracing::debug!(id = job.id, "job was cancelled while waiting in queue");
+                continue;
+            }
+
             let remaining = job.deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 reject_wait_timeout(&state, job);
@@ -149,8 +349,18 @@ pub fn spawn_dispatcher(state: Arc<AppState>, queue: Arc<ModelQueue>) {
                 }
             };
 
+            // If the job was cancelled while we were waiting for slots,
+            // discard it (the permits drop, releasing the slots). The admin
+            // already completed the response via the registry.
+            let Some(_committed) = state.take_pending(job.id) else {
+                tracing::debug!(id = job.id, "job cancelled while waiting for slots");
+                continue;
+            };
+
             queue.active.fetch_add(1, Ordering::SeqCst);
             state.metrics.active.fetch_add(1, Ordering::SeqCst);
+            let wait_ms = (Instant::now() - job.enqueued_at).as_millis();
+            queue.record_wait_and_served(wait_ms);
             tracing::debug!(
                 model = %job.model,
                 waiting = queue.depth(),
@@ -170,6 +380,7 @@ pub fn spawn_dispatcher(state: Arc<AppState>, queue: Arc<ModelQueue>) {
 /// Responds to a queued job that exceeded its wait deadline, without
 /// touching the upstream.
 fn reject_wait_timeout(state: &AppState, job: Job) {
+    state.take_pending(job.id);
     state
         .metrics
         .queue_timeouts_total
@@ -179,9 +390,8 @@ fn reject_wait_timeout(state: &AppState, job: Job) {
         waited_ms = (Instant::now() - job.enqueued_at).as_millis(),
         "queue wait timeout; rejecting request"
     );
-    let _ = job
-        .respond
-        .send(crate::proxy::queue_wait_timeout_response());
+    job.respond
+        .complete(crate::proxy::queue_wait_timeout_response());
 }
 
 /// Forwards one job to the upstream and streams the response back to the
@@ -219,7 +429,7 @@ async fn forward(
                 ],
                 (Some(global), Some(model)),
             );
-            let _ = job.respond.send(response);
+            job.respond.complete(response);
         }
         Err(err) => {
             // No stream is created, so undo the accounting done by the
@@ -236,9 +446,8 @@ async fn forward(
                 error = %err,
                 "upstream request failed"
             );
-            let _ = job
-                .respond
-                .send(crate::proxy::upstream_error_response(&err));
+            job.respond
+                .complete(crate::proxy::upstream_error_response(&err));
         }
     }
 }
@@ -246,14 +455,21 @@ async fn forward(
 /// Wraps the upstream response stream and owns the concurrency permits.
 ///
 /// Dropping this value (client finished, or disconnected) releases the
-/// global and per-model slots and updates the active counters.
+/// global and per-model slots and updates the active counters. The tail of
+/// the stream is also kept (bounded) so the response's token usage can be
+/// counted after the stream ends.
 pub(crate) struct StreamingBody<S> {
     inner: Option<S>,
     metrics: Arc<Metrics>,
     queue: Option<Arc<ModelQueue>>,
+    /// Bounded tail of the stream, used to recover token usage at the end.
+    tail: Vec<u8>,
     /// The permits are held for the full lifetime of the stream.
     _permits: (Option<OwnedSemaphorePermit>, Option<OwnedSemaphorePermit>),
 }
+
+/// How much of the stream's tail to keep for token-usage parsing.
+const MAX_TAIL_BYTES: usize = 256 * 1024;
 
 impl<S> StreamingBody<S> {
     pub(crate) fn new(
@@ -266,6 +482,7 @@ impl<S> StreamingBody<S> {
             inner: Some(inner),
             metrics,
             queue,
+            tail: Vec::new(),
             _permits: permits,
         }
     }
@@ -283,6 +500,13 @@ where
             return Poll::Ready(None);
         };
         match Stream::poll_next(Pin::new(inner), cx) {
+            Poll::Ready(Some(Ok(bytes))) => {
+                this.tail.extend_from_slice(&bytes);
+                if this.tail.len() > MAX_TAIL_BYTES {
+                    this.tail.drain(..this.tail.len() - MAX_TAIL_BYTES);
+                }
+                Poll::Ready(Some(Ok(bytes)))
+            }
             Poll::Ready(Some(item)) => Poll::Ready(Some(item)),
             Poll::Ready(None) => {
                 this.inner.take();
@@ -295,6 +519,14 @@ where
 
 impl<S> Drop for StreamingBody<S> {
     fn drop(&mut self) {
+        // Count token usage for queued (inference) responses; passthrough
+        // responses have no queue and no usage.
+        if let Some(queue) = self.queue.as_ref() {
+            if let Some((prompt, completion)) = parse_token_usage(&self.tail) {
+                self.metrics
+                    .record_tokens(&queue.backend, &queue.name, prompt, completion);
+            }
+        }
         if let Some(queue) = self.queue.take() {
             queue.active.fetch_sub(1, Ordering::SeqCst);
         }
@@ -302,6 +534,63 @@ impl<S> Drop for StreamingBody<S> {
             self.metrics.active.fetch_sub(1, Ordering::SeqCst);
         }
     }
+}
+
+/// Extracts `(prompt_tokens, completion_tokens)` from the tail of a response
+/// stream. Understands Ollama's native shape (`prompt_eval_count` /
+/// `eval_count`, possibly as a stream of NDJSON chunks) and the OpenAI shape
+/// (`usage.prompt_tokens` / `usage.completion_tokens`, possibly as `data:`
+/// stream chunks). Best-effort: returns `None` when nothing matches, and the
+/// caller treats that as "no counts".
+pub(crate) fn parse_token_usage(tail: &[u8]) -> Option<(u64, u64)> {
+    if tail.is_empty() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(tail);
+
+    // Single JSON object (non-streaming responses).
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(text.trim()) {
+        if let Some((prompt, completion)) = ollama_counts(&value) {
+            return Some((prompt, completion));
+        }
+        if let Some((prompt, completion)) = openai_counts(&value) {
+            return Some((prompt, completion));
+        }
+    }
+
+    // Stream of single-line JSON objects (NDJSON / SSE-style `data:` lines).
+    // Scan from the end: usage usually arrives in the final chunk.
+    for line in text.lines().rev().map(str::trim).filter(|l| !l.is_empty()) {
+        let line = line.strip_prefix("data: ").unwrap_or(line);
+        if line == "[DONE]" {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if let Some((prompt, completion)) = ollama_counts(&value) {
+            return Some((prompt, completion));
+        }
+        if let Some((prompt, completion)) = openai_counts(&value) {
+            return Some((prompt, completion));
+        }
+    }
+    None
+}
+
+/// Ollama native shape: `prompt_eval_count` + `eval_count`.
+fn ollama_counts(value: &serde_json::Value) -> Option<(u64, u64)> {
+    let completion = value.get("eval_count")?.as_u64()?;
+    let prompt = value.get("prompt_eval_count")?.as_u64()?;
+    Some((prompt, completion))
+}
+
+/// OpenAI shape: `usage.prompt_tokens` + `usage.completion_tokens`.
+fn openai_counts(value: &serde_json::Value) -> Option<(u64, u64)> {
+    let usage = value.get("usage")?;
+    let prompt = usage.get("prompt_tokens")?.as_u64()?;
+    let completion = usage.get("completion_tokens")?.as_u64()?;
+    Some((prompt, completion))
 }
 
 #[cfg(test)]
@@ -321,8 +610,8 @@ mod tests {
     }
 
     fn test_job() -> Job {
-        let (respond, _response) = oneshot::channel();
         Job {
+            id: 1,
             method: Method::POST,
             path: "/api/chat".into(),
             model: "test".into(),
@@ -331,7 +620,7 @@ mod tests {
             body: Bytes::new(),
             deadline: Instant::now() + Duration::from_secs(30),
             enqueued_at: Instant::now(),
-            respond,
+            respond: SharedResponse::new(),
         }
     }
 

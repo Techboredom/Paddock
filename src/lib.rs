@@ -27,13 +27,14 @@
 //! answers when no default is configured).
 
 pub mod config;
+pub mod dashboard;
 pub mod proxy;
 pub mod queue;
 pub mod state;
 
 use std::sync::Arc;
 
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::Router;
 use tower_http::cors::CorsLayer;
 use tower_http::limit::RequestBodyLimitLayer;
@@ -48,6 +49,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/health", get(proxy::health))
         .route("/ready", get(proxy::ready))
         .route("/metrics", get(proxy::metrics))
+        .route("/dashboard", get(dashboard::dashboard_page))
+        .route("/dashboard/api/queues", get(dashboard::queues))
+        .route("/dashboard/api/jobs", get(dashboard::jobs))
+        .route("/dashboard/api/jobs/{id}", delete(dashboard::cancel_job))
+        .route("/dashboard/api/usage", get(dashboard::usage))
         .route("/api/chat", post(proxy::queued_inference))
         .route("/api/generate", post(proxy::queued_inference))
         .route("/v1/chat/completions", post(proxy::queued_inference))
