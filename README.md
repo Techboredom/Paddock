@@ -156,6 +156,7 @@ Everything is configured via environment variables:
 | `PADDOCK_MAX_QUEUE_PER_MODEL` | `32` | Queue depth per (backend, model) before `503` backpressure. |
 | `PADDOCK_QUEUE_WAIT_TIMEOUT_SECS` | `120` | Max time a request may wait in the queue before `504`. |
 | `PADDOCK_UPSTREAM_TIMEOUT_SECS` | `600` | Hard deadline for a single backend request. |
+| `PADDOCK_DASHBOARD_TOKEN` | unset | Token required to reach the dashboard and its API (`/dashboard`, `/dashboard/api/*`). **At least 16 characters** (`A-Za-z0-9_-` only); unset = dashboard is unauthenticated. |
 | `RUST_LOG` | `info,paddock=debug` | Log filter (e.g. `debug`, `paddock=trace`). |
 
 The legacy `PADDOK_*` spellings are still honored (with a warning logged) for
@@ -164,6 +165,24 @@ bounds the whole upstream request, including the streaming body — long-running
 `stream: true` generations are cut off at that limit.
 
 ## Observability
+
+### Dashboard authentication
+
+The dashboard is an internal ops surface. When `PADDOCK_DASHBOARD_TOKEN` is
+set (at least 16 characters, letters/digits/`-`/`_`), everything under
+`/dashboard` — the page, the JSON API, and job cancellation — requires the
+token. Two ways in:
+
+- **Browsers** — open `/dashboard`, get redirected to a login page, enter the
+  token; Paddock sets an `HttpOnly; SameSite=Lax` cookie (`paddock_dashboard_token`)
+  and redirects back. See `/dashboard/login`.
+- **API clients** — send `Authorization: Bearer <token>`.
+
+When the variable is unset (the default), the dashboard is unauthenticated —
+do not expose the port to untrusted networks in that case. The dashboard
+routes get no permissive CORS, so browsers cannot read them cross-origin;
+the rest of the proxy keeps permissive CORS. `/metrics` and `/ready` remain
+unauthenticated either way — treat the port as internal.
 
 - `GET /health` — liveness probe; always `200` while the proxy is serving,
   with no upstream probe. Safe for frequent use.

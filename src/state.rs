@@ -113,6 +113,9 @@ pub struct AppState {
     pub max_queue_per_model: usize,
     pub wait_timeout: Duration,
     pub metrics: Arc<Metrics>,
+    /// Token required to reach the dashboard and its API. `None` means the
+    /// dashboard is unauthenticated (the default).
+    pub dashboard_token: Option<String>,
     /// Monotonic id source for jobs (unique for the life of the process).
     pub next_job_id: AtomicU64,
     /// Accepted jobs that are not yet forwarded (waiting in a queue or in a
@@ -170,6 +173,7 @@ impl AppState {
             max_queue_per_model: cfg.max_queue_per_model.max(1),
             wait_timeout: cfg.wait_timeout,
             metrics: Arc::new(Metrics::default()),
+            dashboard_token: cfg.dashboard_token.clone(),
             next_job_id: AtomicU64::new(1),
             pending: Mutex::new(HashMap::new()),
             models: Mutex::new(HashMap::new()),

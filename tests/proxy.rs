@@ -78,6 +78,7 @@ fn test_config(addr: SocketAddr) -> Config {
         max_queue_per_model: 8,
         wait_timeout: Duration::from_secs(30),
         upstream_timeout: Duration::from_secs(30),
+        dashboard_token: None,
     }
 }
 

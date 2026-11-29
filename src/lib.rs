@@ -25,7 +25,13 @@
 //! `/health` is an always-200 liveness probe; `/ready` reports per-backend
 //! reachability (503 until the default backend answers, or until any backend
 //! answers when no default is configured).
+//!
+//! A self-contained dashboard (`/dashboard`) shows queue status, recent wait
+//! times, token usage, and lets an operator cancel waiting jobs; its JSON API
+//! lives under `/dashboard/api/*`. When `PADDOCK_DASHBOARD_TOKEN` is set the
+//! dashboard is guarded by that token.
 
+pub mod auth;
 pub mod config;
 pub mod dashboard;
 pub mod proxy;
@@ -34,6 +40,7 @@ pub mod state;
 
 use std::sync::Arc;
 
+use axum::middleware;
 use axum::routing::{delete, get, post};
 use axum::Router;
 use tower_http::cors::CorsLayer;
@@ -43,24 +50,44 @@ use tower_http::trace::TraceLayer;
 use crate::state::AppState;
 
 /// Builds the full HTTP application around `state`.
+///
+/// The dashboard routes live in a separate router so they can get a stricter
+/// treatment: an auth middleware (when the token is configured) and no
+/// permissive CORS layer — the dashboard is same-origin only. Everything else
+/// (inference, health, metrics, passthrough) keeps the permissive CORS so
+/// browser clients can talk to it from anywhere.
 pub fn build_router(state: Arc<AppState>) -> Router {
-    Router::new()
+    let base = Router::new()
         .route("/", get(proxy::root))
         .route("/health", get(proxy::health))
         .route("/ready", get(proxy::ready))
         .route("/metrics", get(proxy::metrics))
-        .route("/dashboard", get(dashboard::dashboard_page))
-        .route("/dashboard/api/queues", get(dashboard::queues))
-        .route("/dashboard/api/jobs", get(dashboard::jobs))
-        .route("/dashboard/api/jobs/{id}", delete(dashboard::cancel_job))
-        .route("/dashboard/api/usage", get(dashboard::usage))
         .route("/api/chat", post(proxy::queued_inference))
         .route("/api/generate", post(proxy::queued_inference))
         .route("/v1/chat/completions", post(proxy::queued_inference))
         .route("/v1/completions", post(proxy::queued_inference))
         .fallback(proxy::passthrough)
+        .layer(CorsLayer::permissive());
+
+    let dashboard = Router::new()
+        .route("/dashboard", get(dashboard::dashboard_page))
+        .route(
+            "/dashboard/login",
+            get(auth::login_page).post(auth::login_submit),
+        )
+        .route("/dashboard/api/queues", get(dashboard::queues))
+        .route("/dashboard/api/jobs", get(dashboard::jobs))
+        .route("/dashboard/api/jobs/{id}", delete(dashboard::cancel_job))
+        .route("/dashboard/api/usage", get(dashboard::usage))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            auth::require_dashboard_auth,
+        ));
+
+    Router::new()
+        .merge(base)
+        .merge(dashboard)
         .layer(RequestBodyLimitLayer::new(64 * 1024 * 1024))
         .layer(TraceLayer::new_for_http())
-        .layer(CorsLayer::permissive())
         .with_state(state)
 }

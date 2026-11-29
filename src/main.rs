@@ -25,6 +25,7 @@ async fn main() -> Result<()> {
         model_concurrency = cfg.model_concurrency,
         max_queue_per_model = cfg.max_queue_per_model,
         wait_timeout_secs = cfg.wait_timeout.as_secs(),
+        dashboard_auth = cfg.dashboard_token.is_some(),
         "paddock starting"
     );
 

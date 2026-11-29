@@ -19,6 +19,9 @@ services:
       # PADDOCK_VLLM_MODELS: "qwen-32b,deepseek-v3"
       # PADDOCK_CPP_URL: http://host.docker.internal:8080
       # PADDOCK_CPP_MODELS: "llama-70b"
+      # Dashboard auth (optional): guard /dashboard and /dashboard/api/*.
+      # Unset = dashboard is unauthenticated; keep the port on a trusted network.
+      # PADDOCK_DASHBOARD_TOKEN: "change-me-at-least-16-chars"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     restart: unless-stopped

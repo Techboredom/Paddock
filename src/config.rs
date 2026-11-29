@@ -30,6 +30,9 @@ pub struct Config {
     pub wait_timeout: Duration,
     /// Hard deadline for a single request against a backend.
     pub upstream_timeout: Duration,
+    /// Optional token required to reach the dashboard (`/dashboard`,
+    /// `/dashboard/api/*`). `None` means the dashboard is unauthenticated.
+    pub dashboard_token: Option<String>,
 }
 
 /// A model server Paddock can queue jobs against.
@@ -97,8 +100,10 @@ impl Config {
                 Some("PADDOK_UPSTREAM_TIMEOUT_SECS"),
                 600,
             ),
+            dashboard_token: env_opt_str("PADDOCK_DASHBOARD_TOKEN", None),
         };
         validate_backend_config(&cfg)?;
+        validate_dashboard_token(&cfg)?;
         Ok(cfg)
     }
 }
@@ -223,6 +228,28 @@ pub(crate) fn validate_backend_config(cfg: &Config) -> Result<()> {
     Ok(())
 }
 
+/// Validates the optional dashboard-auth token.
+///
+/// When set, the token must be at least 16 characters long — it is the only
+/// credential guarding the dashboard and its mutation endpoints, so a weak
+/// or accidentally-short value should fail fast at startup rather than
+/// silently protect an ops surface with nothing.
+fn validate_dashboard_token(cfg: &Config) -> Result<()> {
+    if let Some(token) = &cfg.dashboard_token {
+        let trimmed = token.trim();
+        if trimmed.len() < 16 {
+            bail!("PADDOCK_DASHBOARD_TOKEN must be at least 16 characters");
+        }
+        if !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            bail!("PADDOCK_DASHBOARD_TOKEN may only contain letters, digits, '-' and '_'");
+        }
+    }
+    Ok(())
+}
+
 fn is_http_url(url: &str) -> bool {
     url.starts_with("http://") || url.starts_with("https://")
 }
@@ -244,6 +271,7 @@ mod tests {
             max_queue_per_model: 32,
             wait_timeout: Duration::from_secs(120),
             upstream_timeout: Duration::from_secs(600),
+            dashboard_token: None,
         }
     }
 
