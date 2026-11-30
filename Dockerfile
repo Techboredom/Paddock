@@ -15,7 +15,8 @@ COPY src ./src
 # break the build with "cargo: not found".
 RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=cargo-target,target=/app/target \
-    cargo build --release --locked
+    cargo build --release --locked \
+    && cp -p /app/target/release/paddock /app/paddock
 
 # ---- runtime ----------------------------------------------------------------
 FROM debian:bookworm-slim
@@ -24,7 +25,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
 
-COPY --from=builder /app/target/release/paddock /usr/local/bin/paddock
+COPY --from=builder /app/paddock /usr/local/bin/paddock
 
 # OLLAMA_URL is optional: omit it to run vLLM/llama.cpp-only. When set, it must
 # point at the Ollama host as seen *from this container*:
