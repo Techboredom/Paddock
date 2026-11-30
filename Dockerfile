@@ -10,7 +10,10 @@ COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 
 # Cache the cargo registry and build artifacts across builds.
-RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo \
+# Note: cache only /usr/local/cargo/registry — mounting over /usr/local/cargo
+# would shadow the cargo/rustc binaries installed by the rust image and
+# break the build with "cargo: not found".
+RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=cargo-target,target=/app/target \
     cargo build --release --locked
 
