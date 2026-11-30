@@ -166,6 +166,25 @@ jobs:
           # CA certificates / registry configuration for ctr.int.techboredom.com:8443.
           driver: docker
 
+      - name: Check registry credentials
+        # Fail fast with a clear message instead of the cryptic
+        # "::error::Password required" from the login action when the
+        # secrets are not configured yet.
+        if: github.event_name != 'pull_request'
+        env:
+          REGISTRY_USERNAME: ${{ secrets.REGISTRY_USERNAME }}
+          REGISTRY_PASSWORD: ${{ secrets.REGISTRY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${REGISTRY_USERNAME:-}" || -z "${REGISTRY_PASSWORD:-}" ]]; then
+            echo "ERROR: registry credentials are not set."
+            echo "Add the repo secrets in the Forgejo UI (Repo -> Settings -> Actions):"
+            echo "  REGISTRY_USERNAME"
+            echo "  REGISTRY_PASSWORD"
+            exit 1
+          fi
+          echo "registry credentials present"
+
       - name: Log in to container registry
         if: github.event_name != 'pull_request'
         uses: docker/login-action@v3
