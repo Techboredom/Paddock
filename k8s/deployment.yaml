@@ -24,6 +24,10 @@ spec:
         app.kubernetes.io/name: paddock
         app.kubernetes.io/part-of: paddock
     spec:
+      # Pull credentials for the internal TLS registry (created once per
+      # namespace, see k8s/README.md).
+      imagePullSecrets:
+        - name: paddock-registry
       securityContext:
         runAsNonRoot: true
         seccompProfile:

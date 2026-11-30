@@ -9,11 +9,23 @@
 #
 # Quick start:
 #
-#   # 1. Create the namespace and the secret (never commit the secret)
+#   # 1. Create the namespace, the app secret and the pull secret (never
+#   #    commit secrets):
 #   kubectl apply -f k8s/namespace.yaml
 #   kubectl -n paddock create secret generic paddock-secrets \
 #     --from-literal=PADDOCK_DASHBOARD_TOKEN='change-me-at-least-16-chars' \
 #     --from-literal=PADDOCK_OIDC_CLIENT_SECRET=''  # empty for public PKCE clients
+#
+#   # 1b. Create a DOCKER_CONFIG pull secret for the internal TLS registry.
+#       #    The `docker-registry` secret type is the standard helper:
+#   kubectl -n paddock create secret docker-registry paddock-registry \
+#     --docker-server=ctr.int.techboredom.com:8443 \
+#     --docker-username=<registry-username> \
+#     --docker-password=<registry-password>
+#   # (Optionally add --docker-email=<email>. If the registry serves a CA
+#   #  that the cluster doesn't trust, push the CA in the registry config or
+#   #  use --docker-config with an existing ~/.docker/config.json.)
+#   # The deployment references it via imagePullSecrets -> paddock-registry.
 #
 #   # 2. Edit the ConfigMap env values if needed, then apply:
 #   kubectl apply -k k8s/
