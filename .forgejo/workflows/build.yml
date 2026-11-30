@@ -14,10 +14,15 @@
 # file to move to a different registry); the values shown are the internal
 # registry for this project.
 #
-# The runner assumed here has the docker CLI and access to the host's
-# /var/run/docker.sock (the standard self-hosted Forgejo Runner setup). If
-# your runner is host-based instead, drop the `container:` block and the
-# volume mount below — the steps run identically.
+# The runner must:
+#   - run jobs in the runner's default container (which carries node), so
+#     the checkout action works — do NOT add a custom `container:` block
+#     with an image that lacks node, and
+#   - provide the docker CLI + the host's docker socket to the job (the
+#     standard self-hosted Forgejo runner setup), or run on a host-based
+#     runner with Docker installed.
+# The early "Check environment" step below fails fast with a clear message
+# if the docker CLI is missing.
 #
 # TLS: the registry serves TLS on 8443. If the registry certificate is not
 # trusted by the runner host, the runner / docker must accept it (e.g. add
@@ -44,23 +49,27 @@ jobs:
   build-and-push:
     name: Build and push paddock/padock-server
     runs-on: docker
-    container:
-      # docker CLI image; needs the host docker socket (see README).
-      image: docker:27-cli
-      volumes:
-        - /var/run/docker.sock:/var/run/docker.sock
     timeout-minutes: 30
     steps:
       - name: Checkout
         uses: https://data.forgejo.org/actions/checkout@v7
 
-      - name: Show environment
+      - name: Check environment
         run: |
           set -euo pipefail
           echo "registry=$REGISTRY_HOST"
           echo "image=$IMAGE"
           echo "commit=${{ forgejo.sha }}"
-          docker version --format 'docker {{.Server.Version}}' || true
+          if ! command -v docker >/dev/null 2>&1; then
+            echo "ERROR: docker CLI not found in this job."
+            echo "The runner's default container has no docker CLI — register a"
+            echo "host-based runner with Docker installed, or add a container"
+            echo "image that has the docker CLI AND node (e.g. install the"
+            echo "docker CLI in the image; do not use a CLI-only image such as"
+            echo "docker:*-cli, which also lacks node and breaks actions/checkout)."
+            exit 1
+          fi
+          docker version --format 'docker {{.Server.Version}}' || echo "docker CLI present but daemon unreachable"
 
       - name: Build image
         run: |

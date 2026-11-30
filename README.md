@@ -175,12 +175,18 @@ The registry host and image path are fixed in the workflow as plain `env:`
 defaults (`ctr.int.techboredom.com:8443` / `paddock/padock-server`); edit
 `.forgejo/workflows/build.yml` to change them.
 
-The runner must have the Docker CLI and access to the host's
-`/var/run/docker.sock` (the standard self-hosted setup), or run on a
-host-based runner with Docker installed. If the Forgejo instance cannot
-reach `data.forgejo.org`, replace the checkout action in the workflow with a
-local one (`./.forgejo/actions/checkout@...`) or set the instance's
-`DEFAULT_ACTIONS_URL`.
+The runner must run the job in the runner's **default** container (with
+`node`, so the checkout action works) and provide the `docker` CLI — i.e. a
+standard self-hosted Forgejo runner with Docker access, or a host-based
+runner with Docker installed. Do NOT add a custom `container:` block with a
+CLI-only image (e.g. `docker:27-cli`): that image lacks `node` and the
+checkout action will fail with `node: executable file not found in $PATH`.
+An early "Check environment" step in the workflow fails fast with a clear
+message if the docker CLI is missing.
+
+If the Forgejo instance cannot reach `data.forgejo.org`, replace the checkout
+action in the workflow with a local one
+(`./.forgejo/actions/checkout@...`) or set the instance's `DEFAULT_ACTIONS_URL`.
 
 ## Configuration
 
