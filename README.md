@@ -139,6 +139,49 @@ Or use the provided compose file:
 docker compose up --build
 ```
 
+### Kubernetes
+
+See `k8s/` for a self-contained deployment (namespace, `ConfigMap`,
+`Deployment`, `Service`):
+
+```bash
+kubectl apply -f k8s/namespace.yaml
+kubectl -n paddock create secret generic paddock-secrets \
+  --from-literal=PADDOCK_DASHBOARD_TOKEN='change-me-at-least-16-chars' \
+  --from-literal=PADDOCK_OIDC_CLIENT_SECRET=''
+kubectl apply -k k8s/
+```
+
+- One replica by default — sessions and the job queue are in-memory, so
+  multiple replicas would split state. (Horizontal scaling is out of scope.)
+- `/health` gates liveness, `/ready` gates readiness.
+- No ingress/TLS included — put Paddock behind your cluster's ingress/gateway
+  or keep it on a ClusterIP service. The dashboard is an internal ops surface;
+  protect it (OIDC or `PADDOCK_DASHBOARD_TOKEN`) before exposing it.
+
+## Build pipeline (Forgejo)
+
+`.forgejo/workflows/build.yml` builds and pushes the container image on every
+push to `main` (squash/rebase/merge commits all land as pushes, so merges are
+covered). It also supports manual runs (`workflow_dispatch`).
+
+Required repo configuration before the first run (Forgejo UI → Repo →
+Settings → Actions):
+
+- **Secrets** `REGISTRY_USERNAME` and `REGISTRY_TOKEN` — credentials for
+  `docker login` (or an access token with push rights to the image).
+
+The registry host and image path are fixed in the workflow as plain `env:`
+defaults (`ctr.int.techboredom.com:8443` / `paddock/padock-server`); edit
+`.forgejo/workflows/build.yml` to change them.
+
+The runner must have the Docker CLI and access to the host's
+`/var/run/docker.sock` (the standard self-hosted setup), or run on a
+host-based runner with Docker installed. If the Forgejo instance cannot
+reach `data.forgejo.org`, replace the checkout action in the workflow with a
+local one (`./.forgejo/actions/checkout@...`) or set the instance's
+`DEFAULT_ACTIONS_URL`.
+
 ## Configuration
 
 Everything is configured via environment variables:

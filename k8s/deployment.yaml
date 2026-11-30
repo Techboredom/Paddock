@@ -1,0 +1,84 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: paddock
+  namespace: paddock
+  labels:
+    app.kubernetes.io/name: paddock
+    app.kubernetes.io/part-of: paddock
+spec:
+  # Paddock is a single-node tool: sessions and job state are in-memory, so
+  # more than one replica would scatter sessions across pods. Keep at 1; run
+  # multiple independent instances behind an external gateway if HA is needed.
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: paddock
+  strategy:
+    # Sessions die on restart, so in-place rollouts (no restart-swapping two
+    # replicas) are fine; 1 replica means this is effectively a plain replace.
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: paddock
+        app.kubernetes.io/part-of: paddock
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: paddock
+          # The image pushed by the Forgejo build (see
+          # .forgejo/workflows/build.yml). Pin a sha/digest tag, not latest.
+          image: ctr.int.techboredom.com:8443/paddock/padock-server:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          envFrom:
+            - configMapRef:
+                name: paddock-config
+            - secretRef:
+                name: paddock-secrets
+          # `env` overrides the ConfigMap/Secret values (wins on conflict).
+          env:
+            - name: PADDOCK_LISTEN
+              value: "0.0.0.0:8080"
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "128Mi"
+            limits:
+              cpu: "1000m"
+              memory: "512Mi"
+          securityContext:
+            # The image runs as `nobody`; do not add privileges.
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}

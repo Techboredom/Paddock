@@ -1,0 +1,102 @@
+# Builds and publishes the Paddock image on every push to main (which
+# includes merges — squash/rebase/merge commits all land as pushes to main).
+#
+# Image: ${REGISTRY_HOST}/paddock/padock-server:<tag>
+#   tags: <git sha> (10 chars) and `latest`
+#
+# Before the first run, configure these repo-level values in the Forgejo UI
+# (Repo → Settings → Actions):
+#   secrets:
+#     REGISTRY_USERNAME  username or token used for `docker login`
+#     REGISTRY_TOKEN     password or access token
+#
+# REGISTRY_HOST and IMAGE are set below as plain `env:` defaults (edit this
+# file to move to a different registry); the values shown are the internal
+# registry for this project.
+#
+# The runner assumed here has the docker CLI and access to the host's
+# /var/run/docker.sock (the standard self-hosted Forgejo Runner setup). If
+# your runner is host-based instead, drop the `container:` block and the
+# volume mount below — the steps run identically.
+#
+# TLS: the registry serves TLS on 8443. If the registry certificate is not
+# trusted by the runner host, the runner / docker must accept it (e.g. add
+# the host to the daemon's insecure-registries list or install a local CA).
+name: build-and-push
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+# Concurrency: only one image build at a time; let it finish (don't cancel
+# an in-flight build) so the published image always reflects main.
+concurrency:
+  group: build-and-push
+  cancel-in-progress: false
+
+env:
+  REGISTRY_HOST: ctr.int.techboredom.com:8443
+  IMAGE: paddock/padock-server
+
+jobs:
+  build-and-push:
+    name: Build and push paddock/padock-server
+    runs-on: docker
+    container:
+      # docker CLI image; needs the host docker socket (see README).
+      image: docker:27-cli
+      volumes:
+        - /var/run/docker.sock:/var/run/docker.sock
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: https://data.forgejo.org/actions/checkout@v7
+
+      - name: Show environment
+        run: |
+          set -euo pipefail
+          echo "registry=$REGISTRY_HOST"
+          echo "image=$IMAGE"
+          echo "commit=${{ forgejo.sha }}"
+          docker version --format 'docker {{.Server.Version}}' || true
+
+      - name: Build image
+        run: |
+          set -euo pipefail
+          FULL="$REGISTRY_HOST/$IMAGE"
+          TAG="${{ forgejo.sha }}"
+          TAG="${TAG:0:10}"
+          docker build \
+            -t "$FULL:$TAG" \
+            -t "$FULL:latest" \
+            .
+          echo "built $FULL:$TAG and $FULL:latest"
+
+      - name: Push image
+        env:
+          REGISTRY_USERNAME: ${{ secrets.REGISTRY_USERNAME }}
+          REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+        run: |
+          set -euo pipefail
+          FULL="$REGISTRY_HOST/$IMAGE"
+          TAG="${{ forgejo.sha }}"
+          TAG="${TAG:0:10}"
+
+          # Log into the registry. The token is echoed on stdin rather than
+          # placed on the command line, so it never appears in `ps` or the
+          # job log.
+          printf '%s' "$REGISTRY_TOKEN" | \
+            docker login "$REGISTRY_HOST" \
+              --username "$REGISTRY_USERNAME" \
+              --password-stdin
+
+          docker push "$FULL:$TAG"
+          docker push "$FULL:latest"
+          echo "pushed $FULL:$TAG and $FULL:latest"
+
+      - name: Clean up login state
+        if: always()
+        run: |
+          docker logout "$REGISTRY_HOST" || true

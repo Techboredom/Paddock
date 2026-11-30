@@ -1,0 +1,7 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: paddock
+  labels:
+    app.kubernetes.io/name: paddock
+    app.kubernetes.io/part-of: paddock
