@@ -32,13 +32,15 @@ COPY --from=builder /app/paddock /usr/local/bin/paddock
 #   - separate docker network:  http://<ollama-host>:11434
 #   - macOS/Windows:            http://host.docker.internal:11434
 #   - --network host (Linux):   http://127.0.0.1:11434
+# Note: no baked-in default — an unset OLLAMA_URL means "no default backend",
+# which is the documented contract. A baked-in 127.0.0.1 default would make
+# readiness require a backend that can never exist inside this container.
 #
 # PADDOCK_DASHBOARD_TOKEN (optional) guards the dashboard (/dashboard,
 # /dashboard/api/*) with a shared token. Unset = dashboard is unauthenticated;
 # do not expose the port to untrusted networks in that case. The token must
 # be at least 16 characters of letters, digits, '-' and '_'.
-ENV OLLAMA_URL=http://127.0.0.1:11434 \
-    PADDOCK_LISTEN=0.0.0.0:8080
+ENV PADDOCK_LISTEN=0.0.0.0:8080
 
 EXPOSE 8080
 
