@@ -154,6 +154,9 @@ kubectl -n paddock create secret docker-registry paddock-registry \
   --docker-server=ctr.int.techboredom.com:8443 \
   --docker-username=<registry-username> \
   --docker-password=<registry-password>
+# NOTE: use `-k`, never `-f k8s/kustomization.yaml`. The kustomization file is
+# a build descriptor, not a Kubernetes resource — applying it with -f fails with
+# "no matches for kind \"Kustomization\" ... ensure CRDs are installed first".
 kubectl apply -k k8s/
 ```
 

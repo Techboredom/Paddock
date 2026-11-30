@@ -28,6 +28,9 @@
 #   # The deployment references it via imagePullSecrets -> paddock-registry.
 #
 #   # 2. Edit the ConfigMap env values if needed, then apply:
+#   # NOTE: use `-k`, never `-f k8s/kustomization.yaml`. The kustomization file is
+#   # a build descriptor, not a Kubernetes resource — applying it with -f fails with
+#   # "no matches for kind \"Kustomization\" ... ensure CRDs are installed first".
 #   kubectl apply -k k8s/
 #
 #   # 3. Check:
