@@ -183,7 +183,7 @@ Settings → Actions):
   `docker login` (or an access token with push rights to the image).
 
 The registry host and image path are fixed in the workflow as plain `env:`
-defaults (`ctr.int.techboredom.com:8443` / `paddock/padock-server`); edit
+defaults (`ctr.int.techboredom.com:8443` / `paddock/paddock-server`); edit
 `.forgejo/workflows/build.yml` to change them.
 
 Jobs run on the `docker` label and execute on the host (not inside a

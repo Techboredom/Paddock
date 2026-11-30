@@ -42,7 +42,8 @@ ENV OLLAMA_URL=http://127.0.0.1:11434 \
 
 EXPOSE 8080
 
-USER nobody
+# Run as nobody's numeric UID (65534) so runAsNonRoot can be verified.
+USER 65534
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
     CMD curl -fsS http://127.0.0.1:8080/health > /dev/null || exit 1

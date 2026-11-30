@@ -9,7 +9,7 @@
 #     REGISTRY_USERNAME  username or token used for docker login
 #     REGISTRY_PASSWORD  password or access token
 #
-# The image is pushed to: ctr.int.techboredom.com:8443/paddock/padock-server
+# The image is pushed to: ctr.int.techboredom.com:8443/paddock/paddock-server
 # edit REGISTRY / IMAGE_NAME below to change it.
 #
 # The jobs run on the runner's docker label, which means the job runs on the
@@ -61,7 +61,7 @@ on:
 
 env:
   REGISTRY: ctr.int.techboredom.com:8443
-  IMAGE_NAME: ctr.int.techboredom.com:8443/paddock/padock-server
+  IMAGE_NAME: ctr.int.techboredom.com:8443/paddock/paddock-server
 
 jobs:
   test:

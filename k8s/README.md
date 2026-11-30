@@ -1,7 +1,7 @@
 # Paddock Kubernetes manifests.
 #
 # The image is the one the Forgejo build pushes:
-#   ctr.int.techboredom.com:8443/paddock/padock-server:<tag>
+#   ctr.int.techboredom.com:8443/paddock/paddock-server:<tag>
 # (tags: `<sha>` and `latest`). If your cluster pulls from a different
 # registry, edit `image:` in deployment.yaml before applying. The registry
 # serves TLS on 8443 — the cluster puller must trust it (e.g. a CA bundle in
