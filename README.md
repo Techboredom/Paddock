@@ -168,21 +168,19 @@ covered). It also supports manual runs (`workflow_dispatch`).
 Required repo configuration before the first run (Forgejo UI → Repo →
 Settings → Actions):
 
-- **Secrets** `REGISTRY_USERNAME` and `REGISTRY_TOKEN` — credentials for
+- **Secrets** `REGISTRY_USERNAME` and `REGISTRY_PASSWORD` — credentials for
   `docker login` (or an access token with push rights to the image).
 
 The registry host and image path are fixed in the workflow as plain `env:`
 defaults (`ctr.int.techboredom.com:8443` / `paddock/padock-server`); edit
 `.forgejo/workflows/build.yml` to change them.
 
-The runner must run the job in the runner's **default** container (with
-`node`, so the checkout action works) and provide the `docker` CLI — i.e. a
-standard self-hosted Forgejo runner with Docker access, or a host-based
-runner with Docker installed. Do NOT add a custom `container:` block with a
-CLI-only image (e.g. `docker:27-cli`): that image lacks `node` and the
-checkout action will fail with `node: executable file not found in $PATH`.
-An early "Check environment" step in the workflow fails fast with a clear
-message if the docker CLI is missing.
+Jobs run on the `docker` label and execute on the host (not inside a
+container), so the host needs node, the docker CLI, and access to the host's
+docker socket (the standard self-hosted setup). Do NOT add a custom
+`container:` block with a CLI-only image (e.g. `docker:27-cli`) — that image
+lacks `node` and the checkout action will fail with
+`node: executable file not found in $PATH`.
 
 If the Forgejo instance cannot reach `data.forgejo.org`, replace the checkout
 action in the workflow with a local one

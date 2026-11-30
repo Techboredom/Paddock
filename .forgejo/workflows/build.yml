@@ -1,111 +1,188 @@
-# Builds and publishes the Paddock image on every push to main (which
-# includes merges — squash/rebase/merge commits all land as pushes to main).
+# Build & push the Paddock container image.
 #
-# Image: ${REGISTRY_HOST}/paddock/padock-server:<tag>
-#   tags: <git sha> (10 chars) and `latest`
+# Triggers: push and pull_request on main (with code-affecting paths),
+# workflow_dispatch, and workflow_call. Push to main also tags `:latest`.
+# pull_request runs the test job and builds the image but does NOT push.
 #
-# Before the first run, configure these repo-level values in the Forgejo UI
-# (Repo → Settings → Actions):
+# Required repo configuration (Forgejo UI -> Repo -> Settings -> Actions):
 #   secrets:
-#     REGISTRY_USERNAME  username or token used for `docker login`
-#     REGISTRY_TOKEN     password or access token
+#     REGISTRY_USERNAME  username or token used for docker login
+#     REGISTRY_PASSWORD  password or access token
 #
-# REGISTRY_HOST and IMAGE are set below as plain `env:` defaults (edit this
-# file to move to a different registry); the values shown are the internal
-# registry for this project.
+# The image is pushed to: ctr.int.techboredom.com:8443/paddock/padock-server
+# edit REGISTRY / IMAGE_NAME below to change it.
 #
-# The runner must:
-#   - run jobs in the runner's default container (which carries node), so
-#     the checkout action works — do NOT add a custom `container:` block
-#     with an image that lacks node, and
-#   - provide the docker CLI + the host's docker socket to the job (the
-#     standard self-hosted Forgejo runner setup), or run on a host-based
-#     runner with Docker installed.
-# The early "Check environment" step below fails fast with a clear message
-# if the docker CLI is missing.
-#
-# TLS: the registry serves TLS on 8443. If the registry certificate is not
-# trusted by the runner host, the runner / docker must accept it (e.g. add
-# the host to the daemon's insecure-registries list or install a local CA).
-name: build-and-push
+# The jobs run on the runner's docker label, which means the job runs on the
+# host (not inside a container) — the host needs node, docker CLI and the
+# host's docker socket access (the standard self-hosted setup).
+name: Build & Push Container
 
 on:
   push:
     branches:
       - main
+    paths:
+      - "src/**"
+      - "tests/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "Dockerfile"
+      - ".dockerignore"
+      - ".forgejo/workflows/build.yml"
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "src/**"
+      - "tests/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "Dockerfile"
+      - ".dockerignore"
+      - ".forgejo/workflows/build.yml"
   workflow_dispatch:
-
-# Concurrency: only one image build at a time; let it finish (don't cancel
-# an in-flight build) so the published image always reflects main.
-concurrency:
-  group: build-and-push
-  cancel-in-progress: false
+    inputs:
+      build_version:
+        description: "Optional explicit image tag override (defaults to <cargo-version>-<short-sha>)"
+        required: false
+        default: ""
+  workflow_call:
+    inputs:
+      build_version:
+        description: "Release version tag (without leading v)"
+        required: false
+        type: string
+        default: ""
+      prerelease:
+        description: "Set 'true' to skip :latest and :<major>.<minor> tags"
+        required: false
+        type: string
+        default: "false"
 
 env:
-  REGISTRY_HOST: ctr.int.techboredom.com:8443
-  IMAGE: paddock/padock-server
+  REGISTRY: ctr.int.techboredom.com:8443
+  IMAGE_NAME: ctr.int.techboredom.com:8443/paddock/padock-server
 
 jobs:
-  build-and-push:
-    name: Build and push paddock/padock-server
+  test:
+    name: Run test suite
     runs-on: docker
     timeout-minutes: 30
     steps:
-      - name: Checkout
-        uses: https://data.forgejo.org/actions/checkout@v7
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-      - name: Check environment
+      - name: Ensure Rust toolchain is available
         run: |
           set -euo pipefail
-          echo "registry=$REGISTRY_HOST"
-          echo "image=$IMAGE"
-          echo "commit=${{ forgejo.sha }}"
-          if ! command -v docker >/dev/null 2>&1; then
-            echo "ERROR: docker CLI not found in this job."
-            echo "The runner's default container has no docker CLI — register a"
-            echo "host-based runner with Docker installed, or add a container"
-            echo "image that has the docker CLI AND node (e.g. install the"
-            echo "docker CLI in the image; do not use a CLI-only image such as"
-            echo "docker:*-cli, which also lacks node and breaks actions/checkout)."
-            exit 1
+          if ! command -v cargo >/dev/null 2>&1; then
+            echo "cargo not found on the runner — installing via rustup (minimal profile)"
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --profile minimal --default-toolchain stable
           fi
-          docker version --format 'docker {{.Server.Version}}' || echo "docker CLI present but daemon unreachable"
+          # shell instances are per-step; source rustup's env each time
+          . "$HOME/.cargo/env" 2>/dev/null || true
+          cargo --version
 
-      - name: Build image
+      - name: Run cargo test
         run: |
           set -euo pipefail
-          FULL="$REGISTRY_HOST/$IMAGE"
-          TAG="${{ forgejo.sha }}"
-          TAG="${TAG:0:10}"
-          docker build \
-            -t "$FULL:$TAG" \
-            -t "$FULL:latest" \
-            .
-          echo "built $FULL:$TAG and $FULL:latest"
+          . "$HOME/.cargo/env" 2>/dev/null || true
+          cargo test --locked
 
-      - name: Push image
+  build-and-push:
+    name: Build & push container image
+    needs: test
+    runs-on: docker
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compute build version and image tags
+        id: meta
+        shell: bash
         env:
-          REGISTRY_USERNAME: ${{ secrets.REGISTRY_USERNAME }}
-          REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+          MANUAL_VERSION: ${{ inputs.build_version }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
-          FULL="$REGISTRY_HOST/$IMAGE"
-          TAG="${{ forgejo.sha }}"
-          TAG="${TAG:0:10}"
 
-          # Log into the registry. The token is echoed on stdin rather than
-          # placed on the command line, so it never appears in `ps` or the
-          # job log.
-          printf '%s' "$REGISTRY_TOKEN" | \
-            docker login "$REGISTRY_HOST" \
-              --username "$REGISTRY_USERNAME" \
-              --password-stdin
+          SHORT_SHA="$(git rev-parse --short=7 HEAD)"
+          CARGO_VERSION="$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)"
 
-          docker push "$FULL:$TAG"
-          docker push "$FULL:latest"
-          echo "pushed $FULL:$TAG and $FULL:latest"
+          TAGS=()
+          if [[ -n "${MANUAL_VERSION:-}" ]]; then
+            BUILD_VERSION="${MANUAL_VERSION#v}"
+            TAGS+=("${IMAGE_NAME}:${BUILD_VERSION}")
+            if [[ "$EVENT_NAME" == "workflow_call" ]]; then
+              IS_PRERELEASE="false"
+              if [[ "${INPUT_PRERELEASE:-false}" == "true" || "$BUILD_VERSION" == *-* ]]; then
+                IS_PRERELEASE="true"
+              fi
+              if [[ "$IS_PRERELEASE" == "false" ]]; then
+                if [[ "$BUILD_VERSION" =~ ^([0-9]+\.[0-9]+)\.[0-9]+$ ]]; then
+                  TAGS+=("${IMAGE_NAME}:${BASH_REMATCH[1]}")
+                fi
+                TAGS+=("${IMAGE_NAME}:latest")
+              fi
+            fi
+          elif [[ "${GITHUB_REF_TYPE:-}" == "tag" || "${GITHUB_REF:-}" == refs/tags/* ]]; then
+            RAW_TAG="${GITHUB_REF_NAME:-${GITHUB_REF#refs/tags/}}"
+            BUILD_VERSION="${RAW_TAG#v}"
+            TAGS+=("${IMAGE_NAME}:${BUILD_VERSION}")
+            # Also update :<major>.<minor> and :latest for non-prerelease tags
+            if [[ "${INPUT_PRERELEASE:-false}" != "true" && "$BUILD_VERSION" != *-* ]]; then
+              if [[ "$BUILD_VERSION" =~ ^([0-9]+\.[0-9]+)\.[0-9]+$ ]]; then
+                TAGS+=("${IMAGE_NAME}:${BASH_REMATCH[1]}")
+              fi
+              TAGS+=("${IMAGE_NAME}:latest")
+            fi
+          else
+            BUILD_VERSION="${CARGO_VERSION}-${SHORT_SHA}"
+            TAGS+=("${IMAGE_NAME}:${BUILD_VERSION}")
+            if [[ "${GITHUB_REF:-}" == "refs/heads/main" ]]; then
+              TAGS+=("${IMAGE_NAME}:latest")
+            fi
+          fi
 
-      - name: Clean up login state
-        if: always()
-        run: |
-          docker logout "$REGISTRY_HOST" || true
+          echo "build_version=${BUILD_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "created=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+          {
+            echo "tags<<EOF"
+            printf '%s\n' "${TAGS[@]}"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Resolved build_version=${BUILD_VERSION}"
+          printf 'Image tags:\n'
+          printf '  - %s\n' "${TAGS[@]}"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+        with:
+          # Use the host Docker daemon driver so Buildx inherits any internal
+          # CA certificates / registry configuration for ctr.int.techboredom.com:8443.
+          driver: docker
+
+      - name: Log in to container registry
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ secrets.REGISTRY_USERNAME }}
+          password: ${{ secrets.REGISTRY_PASSWORD }}
+
+      - name: Build and push image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: |
+            org.opencontainers.image.version=${{ steps.meta.outputs.build_version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.created=${{ steps.meta.outputs.created }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
