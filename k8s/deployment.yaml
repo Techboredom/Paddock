@@ -24,8 +24,7 @@ spec:
         app.kubernetes.io/name: paddock
         app.kubernetes.io/part-of: paddock
     spec:
-      # Pull credentials for the internal TLS registry (created once per
-      # namespace, see k8s/README.md).
+      # Pull credentials (created out-of-band, see k8s/README.md).
       imagePullSecrets:
         - name: paddock-registry
       securityContext:
@@ -37,9 +36,9 @@ spec:
           type: RuntimeDefault
       containers:
         - name: paddock
-          # The image pushed by the Forgejo build (see
-          # .forgejo/workflows/build.yml). Pin a sha/digest tag, not latest.
-          image: ctr.int.techboredom.com:8443/paddock/paddock-server:latest
+          # Placeholder — the real image is set in the gitignored local
+          # override (k8s/deployment.local.yaml).
+          image: registry.example.com/paddock/paddock-server:latest
           imagePullPolicy: Always
           ports:
             - name: http

@@ -1,1 +1,4 @@
 /target
+
+# Local real deployment values — gitignored (templates are committed in k8s/)
+k8s/*.local.yaml

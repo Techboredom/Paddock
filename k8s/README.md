@@ -1,11 +1,19 @@
 # Paddock Kubernetes manifests.
 #
+# These files are SANITIZED TEMPLATES — placeholder values only. The real
+# values (internal registry hostname, internal backend URLs, model names)
+# are kept in gitignored local files next to these templates:
+#   k8s/configmap.local.yaml
+#   k8s/deployment.local.yaml
+# (`.local.yaml` files are in .gitignore and must never be committed —
+#  the repo is mirrored to a public GitHub repo.)
+#
 # The image is the one the Forgejo build pushes:
-#   ctr.int.techboredom.com:8443/paddock/paddock-server:<tag>
-# (tags: `<sha>` and `latest`). If your cluster pulls from a different
-# registry, edit `image:` in deployment.yaml before applying. The registry
-# serves TLS on 8443 — the cluster puller must trust it (e.g. a CA bundle in
-# the cluster's trust store, or the `imagePullPolicy` handled by your infra).
+#   <registry>/paddock/paddock-server:<tag>
+# (tags: `<sha>` and `latest`). Placeholder registry shown here as
+# registry.example.com — set the real registry in the local deployment.local.yaml.
+# The registry serves TLS — the cluster puller must trust it (e.g. a CA bundle
+# in the cluster's trust store, or the imagePullPolicy handled by your infra).
 #
 # Quick start:
 #
@@ -16,40 +24,42 @@
 #     --from-literal=PADDOCK_DASHBOARD_TOKEN='change-me-at-least-16-chars' \
 #     --from-literal=PADDOCK_OIDC_CLIENT_SECRET=''  # empty for public PKCE clients
 #
-#   # 1b. Create a DOCKER_CONFIG pull secret for the internal TLS registry.
-#       #    The `docker-registry` secret type is the standard helper:
+#   # 1b. Create a DOCKER_CONFIG pull secret. The `docker-registry` secret
+#       #    type is the standard helper:
 #   kubectl -n paddock create secret docker-registry paddock-registry \
-#     --docker-server=ctr.int.techboredom.com:8443 \
+#     --docker-server=<registry-host> \
 #     --docker-username=<registry-username> \
 #     --docker-password=<registry-password>
-#   # (Optionally add --docker-email=<email>. If the registry serves a CA
-#   #  that the cluster doesn't trust, push the CA in the registry config or
-#   #  use --docker-config with an existing ~/.docker/config.json.)
-#   # The deployment references it via imagePullSecrets -> paddock-registry.
+#   # (Optionally add --docker-email=<email>.)
 #
-#   # 2. Edit the ConfigMap env values if needed, then apply:
-#   # NOTE: use `-k`, never `-f k8s/kustomization.yaml`. The kustomization file is
-#   # a build descriptor, not a Kubernetes resource — applying it with -f fails with
-#   # "no matches for kind \"Kustomization\" ... ensure CRDs are installed first".
-#   kubectl apply -k k8s/
+#   # 2. Make local versions of the config-bearing files (copy the template
+#   #    and fill in real values; both files are gitignored):
+#   cp k8s/configmap.yaml k8s/configmap.local.yaml    # set real vLLM/Ollama/llama.cpp URLs
+#   cp k8s/deployment.yaml k8s/deployment.local.yaml  # set the real image:
+#   #    e.g. ctr.my-registry.example.com:8443/paddock/paddock-server:latest
 #
-#   # 3. Check:
+#   # 3. Apply: the skeleton (namespace, service) plus the REAL local files.
+#   #    (The committed configmap/deployment templates are intentionally
+#   #    left out — they point at placeholder hosts.)
+#   # NOTE: use `-k`, never `-f k8s/kustomization.yaml`. The kustomization file
+#   # is a build descriptor, not a Kubernetes resource.
+#   kubectl apply -f k8s/namespace.yaml -f k8s/service.yaml \
+#     -f k8s/configmap.local.yaml -f k8s/deployment.local.yaml
+#
+#   # 4. Check:
 #   kubectl -n paddock get pods,svc
 #   # -> the svc is type LoadBalancer; MetalLB assigns the EXTERNAL-IP
-#   #    (watch for `EXTERNAL-IP` to resolve, ~a few seconds)
 #   kubectl -n paddock get svc paddock -o jsonpath='{.status.loadBalancer.ingress[0].ip}'
 #   kubectl -n paddock port-forward svc/paddock 8080:80
 #   curl http://127.0.0.1:8080/health
 #
-# LoadBalancer endpoint: the service exposes Paddock on a MetalLB external IP
+# LoadBalancer endpoint: the service exposes Paddock on an external IP
 # (port 80 -> app 8080). Note that Paddock's proxy API (/v1, /api/chat) is
 # UNAUTHENTICATED — anyone who can reach the IP can use it. Protect the
 # dashboard (OIDC or PADDOCK_DASHBOARD_TOKEN) and keep the endpoint on a
-# private network/VLAN, or keep the service as ClusterIP inside the cluster.
+# private network/VLAN, or keep the service as ClusterIP.
 #
-# Secrets: paddock-secrets only carries credentials (leaving
-# PADDOCK_DASHBOARD_TOKEN empty is fine — the dashboard will then be
-# unauthenticated, which you should not expose to untrusted networks).
-# Other non-secret config goes in paddock-config (configmap.yaml).
+# Secrets: paddock-secrets only carries credentials. The local config is in
+# `paddock-config`; everything non-secret goes in the local ConfigMap.
 #
 # See the repository README for deployment notes and the Forgejo pipeline.

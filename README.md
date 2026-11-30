@@ -141,23 +141,28 @@ docker compose up --build
 
 ### Kubernetes
 
-See `k8s/` for a self-contained deployment (namespace, `ConfigMap`,
-`Deployment`, `Service`):
+See `k8s/` — it holds SANITIZED TEMPLATES (placeholder image, placeholder
+backend URLs). Real values live in gitignored `k8s/*.local.yaml` files (see
+k8s/README.md); note that the repo is mirrored to a public GitHub repo, so
+internal details (registry hostname, internal backend addresses) must never
+be committed.
 
 ```bash
 kubectl apply -f k8s/namespace.yaml
 kubectl -n paddock create secret generic paddock-secrets \
   --from-literal=PADDOCK_DASHBOARD_TOKEN='change-me-at-least-16-chars' \
   --from-literal=PADDOCK_OIDC_CLIENT_SECRET=''
-# Pull secret for the internal registry (see k8s/README.md for details):
+# Pull secret for the registry (see k8s/README.md for details):
 kubectl -n paddock create secret docker-registry paddock-registry \
-  --docker-server=ctr.int.techboredom.com:8443 \
+  --docker-server=<your-registry-host> \
   --docker-username=<registry-username> \
   --docker-password=<registry-password>
-# NOTE: use `-k`, never `-f k8s/kustomization.yaml`. The kustomization file is
-# a build descriptor, not a Kubernetes resource — applying it with -f fails with
-# "no matches for kind \"Kustomization\" ... ensure CRDs are installed first".
-kubectl apply -k k8s/
+# Then create local real overrides (gitignored) and apply them — never
+# commit real infrastructure values:
+#   cp k8s/configmap.yaml k8s/configmap.local.yaml   # set real backend URLs
+#   cp k8s/deployment.yaml k8s/deployment.local.yaml # set the real image
+kubectl apply -f k8s/namespace.yaml -f k8s/service.yaml \
+  -f k8s/configmap.local.yaml -f k8s/deployment.local.yaml
 ```
 
 - One replica by default — sessions and the job queue are in-memory, so
