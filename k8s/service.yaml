@@ -7,7 +7,13 @@ metadata:
     app.kubernetes.io/name: paddock
     app.kubernetes.io/part-of: paddock
 spec:
-  type: ClusterIP
+  # A LoadBalancer service — MetalLB assigns an external IP from the
+  # configured address pool; check `kubectl -n paddock get svc paddock`
+  # for the EXTERNAL-IP once it's provisioned.
+  # To pin a specific address pool or IP, add an annotation, e.g.:
+  #   metallb.io/address-pool: <pool-name>
+  #   metallb.io/loadBalancerOptions: keepalived.mode=l2
+  type: LoadBalancer
   selector:
     app.kubernetes.io/name: paddock
   ports:

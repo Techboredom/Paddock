@@ -149,15 +149,23 @@ kubectl apply -f k8s/namespace.yaml
 kubectl -n paddock create secret generic paddock-secrets \
   --from-literal=PADDOCK_DASHBOARD_TOKEN='change-me-at-least-16-chars' \
   --from-literal=PADDOCK_OIDC_CLIENT_SECRET=''
+# Pull secret for the internal registry (see k8s/README.md for details):
+kubectl -n paddock create secret docker-registry paddock-registry \
+  --docker-server=ctr.int.techboredom.com:8443 \
+  --docker-username=<registry-username> \
+  --docker-password=<registry-password>
 kubectl apply -k k8s/
 ```
 
 - One replica by default — sessions and the job queue are in-memory, so
   multiple replicas would split state. (Horizontal scaling is out of scope.)
 - `/health` gates liveness, `/ready` gates readiness.
-- No ingress/TLS included — put Paddock behind your cluster's ingress/gateway
-  or keep it on a ClusterIP service. The dashboard is an internal ops surface;
-  protect it (OIDC or `PADDOCK_DASHBOARD_TOKEN`) before exposing it.
+- The `paddock` Service is `type: LoadBalancer` — MetalLB assigns an external
+  IP. Note that Paddock's proxy API (`/v1`, `/api/chat`) is unauthenticated,
+  so anyone who can reach the IP can use it; protect that network path or
+  keep the service as ClusterIP. No ingress/TLS is included; the dashboard
+  should be protected (OIDC or `PADDOCK_DASHBOARD_TOKEN`) before you expose
+  the LoadBalancer.
 
 ## Build pipeline (Forgejo)
 

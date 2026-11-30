@@ -32,8 +32,17 @@
 #
 #   # 3. Check:
 #   kubectl -n paddock get pods,svc
+#   # -> the svc is type LoadBalancer; MetalLB assigns the EXTERNAL-IP
+#   #    (watch for `EXTERNAL-IP` to resolve, ~a few seconds)
+#   kubectl -n paddock get svc paddock -o jsonpath='{.status.loadBalancer.ingress[0].ip}'
 #   kubectl -n paddock port-forward svc/paddock 8080:80
 #   curl http://127.0.0.1:8080/health
+#
+# LoadBalancer endpoint: the service exposes Paddock on a MetalLB external IP
+# (port 80 -> app 8080). Note that Paddock's proxy API (/v1, /api/chat) is
+# UNAUTHENTICATED — anyone who can reach the IP can use it. Protect the
+# dashboard (OIDC or PADDOCK_DASHBOARD_TOKEN) and keep the endpoint on a
+# private network/VLAN, or keep the service as ClusterIP inside the cluster.
 #
 # Secrets: paddock-secrets only carries credentials (leaving
 # PADDOCK_DASHBOARD_TOKEN empty is fine — the dashboard will then be
