@@ -1,4 +1,4 @@
-//! Dashboard authentication.
+//! Dashboard authentication and role-based access control.
 //!
 //! The dashboard and its JSON API are ops surfaces. There are two ways in:
 //!
@@ -12,13 +12,15 @@
 //! When neither is configured, the dashboard is unauthenticated (the default).
 //!
 //! The login page, the OIDC login/callback/logout endpoints are public;
-//! everything else under `/dashboard` requires authentication.
+//! everything else under `/dashboard` requires authentication. Mutating API
+//! endpoints (`DELETE /dashboard/api/jobs/{id}`) additionally require at least
+//! the `operator` role (`operator` or `admin`).
 
 use std::sync::Arc;
 
 use axum::body::Body;
 use axum::extract::{Request, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -28,7 +30,9 @@ use serde_json::json;
 use crate::state::AppState;
 
 /// Name of the cookie that carries the dashboard token for browsers.
-const COOKIE_NAME: &str = "paddock_dashboard_token";
+pub(crate) const COOKIE_NAME: &str = "paddock_dashboard_token";
+/// Cookie lifetime for the break-glass dashboard token cookie (8 hours).
+const TOKEN_COOKIE_MAX_AGE: u64 = 8 * 60 * 60;
 /// The public token login page.
 pub(crate) const LOGIN_PATH: &str = "/dashboard/login";
 /// The public OIDC flow paths.
@@ -37,6 +41,62 @@ const OIDC_PATHS: [&str; 3] = [
     "/dashboard/auth/callback",
     "/dashboard/auth/logout",
 ];
+
+/// Dashboard authorization role.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Role {
+    Viewer,
+    Operator,
+    Admin,
+}
+
+impl Role {
+    pub(crate) fn from_str(role: &str) -> Self {
+        match role {
+            "admin" => Self::Admin,
+            "operator" => Self::Operator,
+            _ => Self::Viewer,
+        }
+    }
+
+    pub(crate) fn can_mutate(self) -> bool {
+        matches!(self, Self::Operator | Self::Admin)
+    }
+}
+
+/// Constant-time string comparison that does not short-circuit on length
+/// differences, preventing timing side-channel leaks of secret tokens.
+pub(crate) fn constant_time_eq(left: &str, right: &str) -> bool {
+    let left = left.as_bytes();
+    let right = right.as_bytes();
+    let mut diff = (left.len() ^ right.len()) as u8;
+    let max_len = left.len().max(right.len());
+    for i in 0..max_len {
+        let a = left.get(i).copied().unwrap_or(0);
+        let b = right.get(i).copied().unwrap_or(0);
+        diff |= a ^ b;
+    }
+    diff == 0 && left.len() == right.len()
+}
+
+/// True when cookies should carry the `Secure` attribute (HTTPS redirect URI
+/// configured or request arrived over HTTPS via `X-Forwarded-Proto`).
+pub(crate) fn should_use_secure_cookie(state: &AppState, headers: &HeaderMap) -> bool {
+    let via_forwarded_proto = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|proto| proto.trim().eq_ignore_ascii_case("https"));
+    let via_oidc_redirect = state
+        .oidc_runtime
+        .as_ref()
+        .is_some_and(|rt| rt.config.redirect_uri.starts_with("https://"));
+    via_forwarded_proto || via_oidc_redirect
+}
+
+pub(crate) fn token_cookie_clear(secure: bool) -> String {
+    let secure_attr = if secure { "; Secure" } else { "" };
+    format!("{COOKIE_NAME}=; Path=/dashboard; HttpOnly; SameSite=Lax; Max-Age=0{secure_attr}")
+}
 
 fn read_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
     let cookie = headers.get(header::COOKIE)?.to_str().ok()?;
@@ -61,24 +121,31 @@ fn bearer_token(headers: &HeaderMap) -> Option<String> {
     }
 }
 
-/// True when the request is authenticated: either via the shared token (the
-/// break-glass admin path) or via a valid OIDC session. When neither is
-/// configured the dashboard is unauthenticated.
-fn is_authorized(state: &AppState, headers: &HeaderMap) -> bool {
-    // Shared token (break-glass): always valid when configured.
+/// Resolves the caller's authenticated [`Role`], if any:
+/// - Shared token (break-glass): grants [`Role::Admin`].
+/// - Valid OIDC session: grants the session's mapped [`Role`].
+/// - Neither configured: grants [`Role::Admin`] (unauthenticated mode).
+pub(crate) fn authenticated_role(state: &AppState, headers: &HeaderMap) -> Option<Role> {
     if let Some(expected) = state.dashboard_token.as_ref() {
-        let via_cookie = read_cookie(headers, COOKIE_NAME).as_deref() == Some(expected.as_str());
-        let via_header = bearer_token(headers).as_deref() == Some(expected.as_str());
+        let via_cookie = read_cookie(headers, COOKIE_NAME)
+            .as_deref()
+            .is_some_and(|cookie| constant_time_eq(cookie, expected));
+        let via_header = bearer_token(headers)
+            .as_deref()
+            .is_some_and(|token| constant_time_eq(token, expected));
         if via_cookie || via_header {
-            return true;
+            return Some(Role::Admin);
         }
     }
-    // OIDC session.
-    if state.oidc_runtime.is_some() && crate::oidc::session_for_request(state, headers).is_some() {
-        return true;
+    if state.oidc_runtime.is_some() {
+        if let Some((_, session)) = crate::oidc::session_for_request(state, headers) {
+            return Some(Role::from_str(&session.role));
+        }
     }
-    // Neither configured → open.
-    state.dashboard_token.is_none() && state.oidc_runtime.is_none()
+    if state.dashboard_token.is_none() && state.oidc_runtime.is_none() {
+        return Some(Role::Admin);
+    }
+    None
 }
 
 /// Middleware guarding `/dashboard/*` (except the public login/auth paths).
@@ -91,7 +158,17 @@ pub async fn require_dashboard_auth(
     if path == LOGIN_PATH || OIDC_PATHS.contains(&path.as_str()) {
         return next.run(request).await;
     }
-    if is_authorized(&state, request.headers()) {
+    if let Some(role) = authenticated_role(&state, request.headers()) {
+        let is_mutating = !matches!(*request.method(), Method::GET | Method::HEAD);
+        if is_mutating && !role.can_mutate() {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(
+                    json!({ "error": "insufficient permissions: operator or admin role required" }),
+                ),
+            )
+                .into_response();
+        }
         return next.run(request).await;
     }
     if path.starts_with("/dashboard/api/") {
@@ -130,7 +207,7 @@ pub struct LoginForm {
 /// The login page: a small form for the shared dashboard token. Public by
 /// design (the token check happens on submit).
 pub async fn login_page(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if state.dashboard_token.is_none() || is_authorized(&state, &headers) {
+    if state.dashboard_token.is_none() || authenticated_role(&state, &headers).is_some() {
         // Nothing to log in to (or already signed in) — straight to the dashboard.
         return redirect("/dashboard");
     }
@@ -144,14 +221,22 @@ pub async fn login_page(State(state): State<Arc<AppState>>, headers: HeaderMap) 
 /// Validates the submitted token and sets the cookie on success.
 pub async fn login_submit(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     axum::Form(form): axum::Form<LoginForm>,
 ) -> Response {
     let Some(expected) = state.dashboard_token.as_ref() else {
         // No token configured — nothing to check; straight to the dashboard.
         return redirect("/dashboard");
     };
-    if form.token == *expected {
-        let cookie = format!("{COOKIE_NAME}={expected}; Path=/; HttpOnly; SameSite=Lax");
+    if constant_time_eq(&form.token, expected) {
+        let secure_attr = if should_use_secure_cookie(&state, &headers) {
+            "; Secure"
+        } else {
+            ""
+        };
+        let cookie = format!(
+            "{COOKIE_NAME}={expected}; Path=/dashboard; HttpOnly; SameSite=Lax; Max-Age={TOKEN_COOKIE_MAX_AGE}{secure_attr}"
+        );
         Response::builder()
             .status(StatusCode::SEE_OTHER)
             .header(header::LOCATION, "/dashboard")
@@ -222,4 +307,18 @@ fn escape_html(text: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn constant_time_eq_matches_only_identical_strings() {
+        assert!(constant_time_eq("secret-token-1234", "secret-token-1234"));
+        assert!(!constant_time_eq("secret-token-1234", "secret-token-1235"));
+        assert!(!constant_time_eq("secret-token-1234", "secret-token-123"));
+        assert!(!constant_time_eq("secret-token-1234", ""));
+        assert!(constant_time_eq("", ""));
+    }
 }

@@ -196,3 +196,38 @@ async fn queued_request_exceeding_wait_deadline_is_rejected() {
 
     assert_eq!(first.await.unwrap().0, StatusCode::OK);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn client_disconnect_while_waiting_in_queue_does_not_forward_upstream() {
+    let inflight = Arc::new(AtomicIsize::new(0));
+    let peak = Arc::new(AtomicIsize::new(0));
+    let addr = spawn_mock(inflight.clone(), peak.clone(), Duration::from_millis(300)).await;
+
+    let state = Arc::new(AppState::new(test_config(addr, 1, 1, 4)));
+    let app = build_router(state.clone());
+    let payload = json!({ "model": "test", "messages": [], "stream": false }).to_string();
+
+    // Hold the single slot for 300ms.
+    let first = tokio::spawn(send_request(app.clone(), payload.clone()));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Second client connects and enters the queue, then disconnects after 40ms.
+    let _ = tokio::time::timeout(
+        Duration::from_millis(40),
+        send_request(app.clone(), payload),
+    )
+    .await;
+
+    // Wait for the first request to complete and give the dispatcher a brief window.
+    assert_eq!(first.await.unwrap().0, StatusCode::OK);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Only the first request should have been served upstream.
+    let queues = state.all_queues();
+    assert_eq!(queues.len(), 1);
+    assert_eq!(
+        queues[0].stats().served,
+        1,
+        "disconnected client's job must not be forwarded upstream"
+    );
+}

@@ -9,6 +9,11 @@ use tokio::sync::Semaphore;
 use crate::config::{Backend, Config};
 use crate::queue::{spawn_dispatcher, ModelQueue, SharedResponse};
 
+/// Maximum number of distinct `(backend, model)` queues and token-usage
+/// buckets tracked concurrently in memory. When full, idle queues are evicted
+/// and their background dispatchers shut down before allocating a new queue.
+pub const MAX_MODEL_QUEUES: usize = 256;
+
 /// A job that has been accepted into the queue but has not yet been
 /// forwarded to a backend. Tracked in the `AppState::pending` registry so the
 /// dashboard can list and cancel such jobs.
@@ -60,9 +65,17 @@ impl Metrics {
             .per_model_tokens
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let entry = per
-            .entry((backend.to_string(), model.to_string()))
-            .or_default();
+        let key = (backend.to_string(), model.to_string());
+        if !per.contains_key(&key) && per.len() >= MAX_MODEL_QUEUES {
+            if let Some(evict_key) = per
+                .iter()
+                .min_by_key(|(_, totals)| totals.requests)
+                .map(|(k, _)| k.clone())
+            {
+                per.remove(&evict_key);
+            }
+        }
+        let entry = per.entry(key).or_default();
         entry.prompt += prompt;
         entry.completion += completion;
         entry.requests += 1;
@@ -213,14 +226,48 @@ impl AppState {
 
     /// Returns the FIFO queue for `(backend, model)`, creating it (and its
     /// dispatcher task) on first use.
-    pub fn queue_for(self: &Arc<Self>, backend: &Backend, model: &str) -> Arc<ModelQueue> {
+    ///
+    /// When [`MAX_MODEL_QUEUES`] distinct queues are already tracked, an idle
+    /// queue is evicted (and its dispatcher task terminated) to make room.
+    /// Returns `None` only when all [`MAX_MODEL_QUEUES`] queues are currently
+    /// busy with waiting or active requests.
+    pub fn try_queue_for(
+        self: &Arc<Self>,
+        backend: &Backend,
+        model: &str,
+    ) -> Option<Arc<ModelQueue>> {
         let key = format!("{}:{}", backend.name, model);
         let mut models = self
             .models
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(queue) = models.get(&key) {
-            return Arc::clone(queue);
+            if !queue.is_closed() {
+                return Some(Arc::clone(queue));
+            }
+            models.remove(&key);
+        }
+        if models.len() >= MAX_MODEL_QUEUES {
+            // Find an idle candidate (preferring least-served queues) and
+            // atomically close it before removing it from the map.
+            let mut candidates: Vec<(String, u64)> = models
+                .iter()
+                .map(|(k, q)| (k.clone(), q.served_count()))
+                .collect();
+            candidates.sort_by_key(|(_, served)| *served);
+            let mut evicted = false;
+            for (candidate_key, _) in candidates {
+                if let Some(q) = models.get(&candidate_key) {
+                    if q.try_close_if_idle() {
+                        models.remove(&candidate_key);
+                        evicted = true;
+                        break;
+                    }
+                }
+            }
+            if !evicted {
+                return None;
+            }
         }
         let queue = Arc::new(ModelQueue::new(
             model.to_string(),
@@ -229,25 +276,41 @@ impl AppState {
         ));
         spawn_dispatcher(Arc::clone(self), Arc::clone(&queue));
         models.insert(key, Arc::clone(&queue));
+        Some(queue)
+    }
+
+    /// Returns the FIFO queue for `(backend, model)`, creating it on first use.
+    pub fn queue_for(self: &Arc<Self>, backend: &Backend, model: &str) -> Arc<ModelQueue> {
+        if let Some(queue) = self.try_queue_for(backend, model) {
+            return queue;
+        }
+        let queue = Arc::new(ModelQueue::new(
+            model.to_string(),
+            backend.name.clone(),
+            self.model_concurrency,
+        ));
+        spawn_dispatcher(Arc::clone(self), Arc::clone(&queue));
         queue
     }
 
-    /// Removes a waiting job by id: the job leaves the FIFO queue if it is
-    /// queued, and leaves the pending registry if it is waiting for slots.
-    /// Returns the job's pending entry so the caller can answer the waiting
-    /// client. Returns `None` when no such waiting job exists (unknown id, or
-    /// already forwarded).
+    /// Removes a waiting job by id (administrator cancellation): the job
+    /// leaves the FIFO queue if it is queued, leaves the pending registry,
+    /// and increments the queue's `cancelled` counter.
     pub(crate) fn remove_waiting_job(&self, id: u64) -> Option<PendingJob> {
-        // If the job is still waiting in a FIFO, remove it. The counter on
-        // the queue is handled below (exactly once).
+        let pending = self.abort_waiting_job(id)?;
+        pending.queue.record_cancelled();
+        Some(pending)
+    }
+
+    /// Removes a waiting job by id without incrementing the administrator
+    /// cancellation counter (used when a client disconnects while queued).
+    pub(crate) fn abort_waiting_job(&self, id: u64) -> Option<PendingJob> {
         for queue in self.all_queues() {
             if queue.remove_waiting_job(id).is_some() {
                 break;
             }
         }
-        let pending = self.take_pending(id)?;
-        pending.queue.record_cancelled();
-        Some(pending)
+        self.take_pending(id)
     }
 
     /// Registers a job as still waiting (deque or dispatcher). Call before

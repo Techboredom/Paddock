@@ -16,12 +16,15 @@
 //! * **Streaming-safe accounting** — concurrency slots are held until the
 //!   response stream is actually delivered (or the client disconnects).
 //!
-//! Inference endpoints (`/api/chat`, `/api/generate`, `/v1/chat/completions`,
-//! `/v1/completions`) are queued. Each request is routed by its `model`
+//! Inference endpoints (`/api/chat`, `/api/generate`, `/api/embed`,
+//! `/api/embeddings`, `/v1/chat/completions`, `/v1/completions`,
+//! `/v1/embeddings`) are queued. Each request is routed by its `model`
 //! field to the backend that serves it (vLLM and llama.cpp are supported in
 //! addition to Ollama; Ollama is optional — it is the catch-all backend when
 //! configured, otherwise models must be explicitly listed for a named backend).
-//! Everything else is proxied straight through to the default (Ollama) backend.
+//! Read-only non-inference endpoints are proxied to the default (Ollama)
+//! backend; mutating management endpoints (`/api/delete`, `/api/pull`, …) are
+//! blocked by default unless explicitly authorized.
 //! `/health` is an always-200 liveness probe; `/ready` reports per-backend
 //! reachability (503 until the default backend answers, or until any backend
 //! answers when no default is configured).
@@ -46,10 +49,11 @@ pub mod state;
 
 use std::sync::Arc;
 
+use axum::http::Method;
 use axum::middleware;
 use axum::routing::{delete, get, post};
 use axum::Router;
-use tower_http::cors::CorsLayer;
+use tower_http::cors::{Any, CorsLayer};
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::trace::TraceLayer;
 
@@ -58,11 +62,17 @@ use crate::state::AppState;
 /// Builds the full HTTP application around `state`.
 ///
 /// The dashboard routes live in a separate router so they can get a stricter
-/// treatment: an auth middleware (when the token is configured) and no
-/// permissive CORS layer — the dashboard is same-origin only. Everything else
-/// (inference, health, metrics, passthrough) keeps the permissive CORS so
-/// browser clients can talk to it from anywhere.
+/// treatment: an auth middleware (when the token or OIDC is configured) and no
+/// permissive CORS layer — the dashboard is same-origin only. Inference and
+/// read-only endpoints allow cross-origin `GET`/`POST`/`HEAD`/`OPTIONS` (never
+/// `DELETE`) so browser clients can talk to the inference API without enabling
+/// cross-origin destructive calls.
 pub fn build_router(state: Arc<AppState>) -> Router {
+    let cors = CorsLayer::new()
+        .allow_origin(Any)
+        .allow_methods([Method::GET, Method::POST, Method::HEAD, Method::OPTIONS])
+        .allow_headers(Any);
+
     let base = Router::new()
         .route("/", get(proxy::root))
         .route("/health", get(proxy::health))
@@ -70,10 +80,13 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/metrics", get(proxy::metrics))
         .route("/api/chat", post(proxy::queued_inference))
         .route("/api/generate", post(proxy::queued_inference))
+        .route("/api/embed", post(proxy::queued_inference))
+        .route("/api/embeddings", post(proxy::queued_inference))
         .route("/v1/chat/completions", post(proxy::queued_inference))
         .route("/v1/completions", post(proxy::queued_inference))
+        .route("/v1/embeddings", post(proxy::queued_inference))
         .fallback(proxy::passthrough)
-        .layer(CorsLayer::permissive());
+        .layer(cors);
 
     let dashboard = Router::new()
         .route("/dashboard", get(dashboard::dashboard_page))
@@ -83,7 +96,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/dashboard/auth/login", get(oidc::oidc_login))
         .route("/dashboard/auth/callback", get(oidc::oidc_callback))
-        .route("/dashboard/auth/logout", get(oidc::oidc_logout))
+        .route(
+            "/dashboard/auth/logout",
+            get(oidc::oidc_logout).post(oidc::oidc_logout),
+        )
         .route("/dashboard/api/queues", get(dashboard::queues))
         .route("/dashboard/api/jobs", get(dashboard::jobs))
         .route("/dashboard/api/jobs/{id}", delete(dashboard::cancel_job))

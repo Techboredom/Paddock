@@ -18,7 +18,7 @@ use paddock::build_router;
 use paddock::config::Config;
 use paddock::state::AppState;
 
-/// A mock Ollama that echoes its incoming `host` and `x-client-marker`
+/// A mock Ollama that echoes its incoming `host`, `cookie` and `x-client-marker`
 /// headers back as JSON, and marks its responses with an upstream header.
 fn mock_ollama() -> Router {
     async fn echo(headers: HeaderMap) -> Response {
@@ -32,12 +32,17 @@ fn mock_ollama() -> Router {
             .and_then(|value| value.to_str().ok())
             .unwrap_or("")
             .to_string();
+        let cookie = headers
+            .get("cookie")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+            .to_string();
         Response::builder()
             .status(StatusCode::OK)
             .header("x-upstream-marker", "yes")
             .header("etag", "\"abc\"")
             .body(Body::from(
-                json!({ "host": host, "client_marker": marker }).to_string(),
+                json!({ "host": host, "client_marker": marker, "cookie": cookie }).to_string(),
             ))
             .expect("mock response")
     }
@@ -118,6 +123,7 @@ async fn passthrough_forwards_response_headers_and_strips_host() {
         .method(Method::GET)
         .uri("/api/tags")
         .header("host", "client-host.example.com")
+        .header("cookie", "paddock_dashboard_token=super-secret-token")
         .header("x-client-marker", "hello")
         .body(Body::empty())
         .expect("valid request");
@@ -136,7 +142,7 @@ async fn passthrough_forwards_response_headers_and_strips_host() {
         Some("\"abc\"")
     );
     // The upstream saw the proxy's host (re-set from the URL), never the
-    // client's host, and did receive the arbitrary client header.
+    // client's host or cookies, and did receive the arbitrary client header.
     assert!(
         body.contains("127.0.0.1"),
         "mock saw the upstream host: {body}"
@@ -146,8 +152,64 @@ async fn passthrough_forwards_response_headers_and_strips_host() {
         "client host was stripped: {body}"
     );
     assert!(
+        !body.contains("super-secret-token"),
+        "client cookie was stripped: {body}"
+    );
+    assert!(
         body.contains("hello"),
         "arbitrary client headers are forwarded: {body}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn passthrough_blocks_destructive_admin_endpoints_by_default() {
+    let addr = spawn_mock().await;
+    let state = Arc::new(AppState::new(test_config(addr)));
+    let app = build_router(state);
+
+    for (method, uri) in [
+        (Method::DELETE, "/api/delete"),
+        (Method::POST, "/api/pull"),
+        (Method::POST, "/api/create"),
+        (Method::POST, "/api/push"),
+        (Method::POST, "/api/copy"),
+    ] {
+        let request = Request::builder()
+            .method(method.clone())
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"name":"llama3"}"#))
+            .expect("valid request");
+        let (status, _headers, body) = send(app.clone(), request).await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "{method} {uri} should be blocked by default: {body}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queued_inference_rejects_overly_long_or_empty_model_names() {
+    let addr = spawn_mock().await;
+    let state = Arc::new(AppState::new(test_config(addr)));
+    let app = build_router(state.clone());
+
+    let long_model = "m".repeat(300);
+    for bad_model in ["", "   ", long_model.as_str()] {
+        let payload = json!({ "model": bad_model, "messages": [] }).to_string();
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/api/chat")
+            .header("content-type", "application/json")
+            .body(Body::from(payload))
+            .expect("valid request");
+        let (status, _headers, _body) = send(app.clone(), request).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+    assert!(
+        state.all_queues().is_empty(),
+        "rejected model names must not allocate queues"
     );
 }
 
@@ -208,6 +270,10 @@ async fn health_is_always_ok_and_ready_reports_upstream() {
     assert!(
         body.contains("\"ready\""),
         "readiness reflects upstream: {body}"
+    );
+    assert!(
+        !body.contains(&addr.to_string()),
+        "ready endpoint does not disclose internal upstream URL: {body}"
     );
 }
 

@@ -127,7 +127,8 @@ impl Config {
                 Some("PADDOK_UPSTREAM_TIMEOUT_SECS"),
                 600,
             ),
-            dashboard_token: env_opt_str("PADDOCK_DASHBOARD_TOKEN", None),
+            dashboard_token: env_opt_str("PADDOCK_DASHBOARD_TOKEN", None)
+                .map(|token| token.trim().to_string()),
             oidc: read_oidc_config()?,
         };
         validate_backend_config(&cfg)?;
@@ -166,9 +167,9 @@ fn read_oidc_config() -> Result<Option<OidcConfig>> {
         });
     let oidc = OidcConfig {
         issuer_url: issuer_url.trim_end_matches('/').to_string(),
-        client_id,
+        client_id: client_id.trim().to_string(),
         client_secret: env_opt_str("PADDOCK_OIDC_CLIENT_SECRET", None),
-        redirect_uri,
+        redirect_uri: redirect_uri.trim().to_string(),
         admin_group: env_str("PADDOCK_OIDC_ADMIN_GROUP", None, "paddock-admin"),
         operator_group: env_str("PADDOCK_OIDC_OPERATOR_GROUP", None, "paddock-operator"),
         scopes,
@@ -320,11 +321,10 @@ pub(crate) fn validate_backend_config(cfg: &Config) -> Result<()> {
 /// silently protect an ops surface with nothing.
 fn validate_dashboard_token(cfg: &Config) -> Result<()> {
     if let Some(token) = &cfg.dashboard_token {
-        let trimmed = token.trim();
-        if trimmed.len() < 16 {
+        if token.len() < 16 {
             bail!("PADDOCK_DASHBOARD_TOKEN must be at least 16 characters");
         }
-        if !trimmed
+        if !token
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
         {
@@ -503,5 +503,18 @@ mod tests {
         cfg.vllm_url = Some("http://127.0.0.1:8000".into());
         cfg.vllm_models = vec!["qwen-32b".into()];
         assert!(validate_backend_config(&cfg).is_ok());
+    }
+
+    #[test]
+    fn dashboard_token_validation_rejects_untrimmed_or_short_tokens() {
+        let mut cfg = base_config();
+        cfg.dashboard_token = Some("short-token".into());
+        assert!(validate_dashboard_token(&cfg).is_err());
+
+        cfg.dashboard_token = Some("valid-token-123456\n".into());
+        assert!(validate_dashboard_token(&cfg).is_err());
+
+        cfg.dashboard_token = Some("valid-token-123456".into());
+        assert!(validate_dashboard_token(&cfg).is_ok());
     }
 }

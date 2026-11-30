@@ -11,8 +11,36 @@ use serde_json::json;
 use tokio::sync::OwnedSemaphorePermit;
 
 use crate::config::Backend;
-use crate::queue::{Job, ModelQueue, StreamingBody};
+use crate::queue::{Job, ModelQueue, SharedResponse, StreamingBody};
 use crate::state::{AppState, Metrics};
+
+/// Maximum length in bytes of a `model` identifier accepted from a request body.
+pub const MAX_MODEL_NAME_LEN: usize = 256;
+
+/// Guard that aborts a queued job if the HTTP client disconnects before the
+/// job's response is completed.
+struct QueuedJobGuard {
+    state: Arc<AppState>,
+    job_id: u64,
+    respond: SharedResponse,
+    disarmed: bool,
+}
+
+impl Drop for QueuedJobGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            self.respond.abort();
+            if let Some(pending) = self.state.abort_waiting_job(self.job_id) {
+                tracing::debug!(
+                    id = self.job_id,
+                    backend = %pending.backend,
+                    model = %pending.model,
+                    "client disconnected while waiting in queue; job aborted"
+                );
+            }
+        }
+    }
+}
 
 /// Returns the `model` field of an inference JSON body, or `"unknown"`.
 pub(crate) fn extract_model(body: &Bytes) -> String {
@@ -51,18 +79,62 @@ fn is_hop_by_hop(key: &HeaderName) -> bool {
     )
 }
 
-/// Strips connection-specific headers before forwarding to the upstream.
-/// Host and content-length are re-set by the HTTP stack from the actual URL
-/// and body, never copied from the client.
+/// Strips connection-specific and browser-cookie headers before forwarding to
+/// the upstream. Host and content-length are re-set by the HTTP stack from the
+/// actual URL and body, and browser cookies (e.g. dashboard session/token
+/// cookies) must never leak to upstream model servers.
 pub(crate) fn filter_headers(headers: &HeaderMap) -> HeaderMap {
     let mut forwarded = HeaderMap::new();
     for (key, value) in headers {
-        if is_hop_by_hop(key) || key == header::HOST || key == header::CONTENT_LENGTH {
+        if is_hop_by_hop(key)
+            || key == header::HOST
+            || key == header::CONTENT_LENGTH
+            || key == header::COOKIE
+        {
             continue;
         }
         forwarded.append(key, value.clone());
     }
     forwarded
+}
+
+/// True when `path` is a native Ollama inference endpoint (not part of the
+/// OpenAI-compatible `/v1/*` API).
+fn is_native_ollama_inference_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/api/chat" | "/api/generate" | "/api/embed" | "/api/embeddings"
+    )
+}
+
+/// True when a passthrough request targets a mutating/destructive Ollama
+/// management endpoint (`/api/delete`, `/api/pull`, `/api/push`,
+/// `/api/create`, `/api/copy`, `/api/blobs/*`, or any `DELETE` request).
+fn is_mutating_admin_passthrough(method: &Method, path: &str) -> bool {
+    if *method == Method::DELETE {
+        return true;
+    }
+    matches!(
+        path,
+        "/api/delete" | "/api/pull" | "/api/push" | "/api/create" | "/api/copy"
+    ) || (path.starts_with("/api/blobs") && !matches!(*method, Method::GET | Method::HEAD))
+}
+
+/// Mutating Ollama management endpoints are blocked by default unless
+/// `PADDOCK_ALLOW_ADMIN_PASSTHROUGH=true` is set or dashboard authentication
+/// is configured and the request presents valid operator/admin credentials.
+fn admin_passthrough_allowed(state: &AppState, headers: &HeaderMap) -> bool {
+    if std::env::var("PADDOCK_ALLOW_ADMIN_PASSTHROUGH")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+    {
+        return true;
+    }
+    let dashboard_auth_configured = state.dashboard_token.is_some() || state.oidc_runtime.is_some();
+    if dashboard_auth_configured {
+        return crate::auth::authenticated_role(state, headers)
+            .is_some_and(|role| role.can_mutate());
+    }
+    false
 }
 
 /// Inference endpoint handler: the request is queued per (backend, model)
@@ -76,6 +148,17 @@ pub async fn queued_inference(
 ) -> Response {
     let path = path_of(&uri);
     let model = extract_model(&body);
+    if model.trim().is_empty() || model.len() > MAX_MODEL_NAME_LEN {
+        tracing::warn!(
+            len = model.len(),
+            "rejecting invalid or overly long model name"
+        );
+        return error_json(
+            StatusCode::BAD_REQUEST,
+            format!("invalid model name: must be non-empty and at most {MAX_MODEL_NAME_LEN} bytes"),
+        );
+    }
+
     let Some(backend) = state.select_backend(&model) else {
         tracing::warn!(model = %model, "no backend serves this model");
         return unroutable_model_response(&model, &state);
@@ -84,7 +167,7 @@ pub async fn queued_inference(
     // Native Ollama paths only exist on Ollama. vLLM and llama.cpp only
     // expose the OpenAI-compatible API, so sending an Ollama-native request
     // to them would fail upstream with a confusing error.
-    if !backend.native_paths && matches!(uri.path(), "/api/chat" | "/api/generate") {
+    if !backend.native_paths && is_native_ollama_inference_path(uri.path()) {
         tracing::warn!(
             model = %model,
             backend = %backend.name,
@@ -94,10 +177,18 @@ pub async fn queued_inference(
         return incompatible_endpoint_response(&model, &backend, uri.path());
     }
 
-    let queue = state.queue_for(&backend, &model);
     state.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
+    let Some(queue) = state.try_queue_for(&backend, &model) else {
+        state.metrics.rejected_total.fetch_add(1, Ordering::Relaxed);
+        tracing::warn!(
+            model = %model,
+            backend = %backend.name,
+            "maximum number of active model queues reached; rejecting request"
+        );
+        return too_many_model_queues_response();
+    };
 
-    let respond = crate::queue::SharedResponse::new();
+    let respond = SharedResponse::new();
     let job = Job {
         id: state.next_job_id.fetch_add(1, Ordering::SeqCst),
         method,
@@ -141,7 +232,15 @@ pub async fn queued_inference(
     }
     state.metrics.queued_total.fetch_add(1, Ordering::Relaxed);
 
-    respond.wait().await
+    let mut guard = QueuedJobGuard {
+        state: Arc::clone(&state),
+        job_id,
+        respond: respond.clone(),
+        disarmed: false,
+    };
+    let response = respond.wait().await;
+    guard.disarmed = true;
+    response
 }
 
 /// 400 for a request whose endpoint is not supported by the routed backend.
@@ -149,7 +248,7 @@ fn incompatible_endpoint_response(model: &str, backend: &Backend, path: &str) ->
     error_json(
         StatusCode::BAD_REQUEST,
         format!(
-            "model '{model}' is routed to backend '{}', which only supports the OpenAI-compatible API ('/v1/chat/completions', '/v1/completions'); '{path}' is not supported there",
+            "model '{model}' is routed to backend '{}', which only supports the OpenAI-compatible API ('/v1/chat/completions', '/v1/completions', '/v1/embeddings'); '{path}' is not supported there",
             backend.name
         ),
     )
@@ -177,10 +276,10 @@ fn unroutable_model_response(model: &str, state: &AppState) -> Response {
     )
 }
 
-/// Any other endpoint (e.g. `/api/tags`, `/api/pull`, `/api/show`): forwarded
-/// directly to the default (Ollama) backend without queueing. These endpoints
-/// are Ollama-specific, so when no Ollama backend is configured the request
-/// is refused with `503`.
+/// Any other endpoint (e.g. `/api/tags`, `/api/show`): forwarded directly to
+/// the default (Ollama) backend without queueing. Mutating management
+/// endpoints (`/api/delete`, `/api/pull`, `/api/create`, `/api/copy`,
+/// `/api/push`) are blocked by default unless authorized.
 pub async fn passthrough(
     State(state): State<Arc<AppState>>,
     method: Method,
@@ -196,6 +295,25 @@ pub async fn passthrough(
             "non-inference endpoints are Ollama-specific and the Ollama backend is not configured (OLLAMA_URL is unset)",
         );
     };
+
+    if is_mutating_admin_passthrough(&method, uri.path())
+        && !admin_passthrough_allowed(&state, &headers)
+    {
+        tracing::warn!(
+            method = %method,
+            path = %uri.path(),
+            "blocked unauthenticated mutating Ollama management endpoint"
+        );
+        return error_json(
+            StatusCode::FORBIDDEN,
+            format!(
+                "mutating Ollama management endpoint '{} {}' is blocked by default",
+                method,
+                uri.path()
+            ),
+        );
+    }
+
     let url = format!("{}{}", default.base_url, path);
 
     let mut request = state.upstream.request(method, &url);
@@ -279,6 +397,17 @@ pub(crate) fn queue_full_response(model: &str, depth: usize) -> Response {
         .expect("static response")
 }
 
+fn too_many_model_queues_response() -> Response {
+    Response::builder()
+        .status(StatusCode::SERVICE_UNAVAILABLE)
+        .header(header::RETRY_AFTER, "2")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(error_json_body(
+            "too many distinct model queues active concurrently; try again shortly",
+        )))
+        .expect("static response")
+}
+
 pub(crate) fn queue_wait_timeout_response() -> Response {
     error_json(
         StatusCode::GATEWAY_TIMEOUT,
@@ -287,9 +416,16 @@ pub(crate) fn queue_wait_timeout_response() -> Response {
 }
 
 pub(crate) fn upstream_error_response(err: &reqwest::Error) -> Response {
+    let reason = if err.is_timeout() {
+        "backend request timed out"
+    } else if err.is_connect() {
+        "could not connect to backend"
+    } else {
+        "backend communication error"
+    };
     error_json(
         StatusCode::BAD_GATEWAY,
-        format!("upstream request failed: {err}"),
+        format!("upstream request failed: {reason}"),
     )
 }
 
@@ -318,17 +454,15 @@ pub async fn health() -> Json<serde_json::Value> {
 /// Readiness probe. When the default (Ollama) backend is configured, readiness
 /// requires it to answer — the same contract as before Ollama became optional.
 /// Otherwise the proxy reports ready once any configured backend is reachable.
-/// The body always reports per-backend reachability.
+/// The body always reports per-backend reachability without exposing internal
+/// upstream URLs.
 pub async fn ready(State(state): State<Arc<AppState>>) -> Response {
     let mut report = serde_json::Map::new();
     let mut any_reachable = false;
     let mut default_ready: Option<bool> = None;
     for backend in state.all_backends() {
         let reachable = probe_backend(&state.upstream, &backend).await;
-        report.insert(
-            backend.name.clone(),
-            json!({ "url": backend.base_url, "reachable": reachable }),
-        );
+        report.insert(backend.name.clone(), json!({ "reachable": reachable }));
         if let Some(default) = &state.default_backend {
             if Arc::ptr_eq(&backend, default) {
                 default_ready = Some(reachable);
@@ -477,7 +611,8 @@ fn escape_label(value: &str) -> String {
         .replace('\n', "\\n")
 }
 
-/// Service description / landing page.
+/// Service description / landing page. Internal backend URLs are omitted so
+/// unauthenticated callers cannot enumerate internal network topology.
 pub async fn root(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
     let backends: serde_json::Map<String, serde_json::Value> = state
         .all_backends()
@@ -486,7 +621,6 @@ pub async fn root(State(state): State<Arc<AppState>>) -> Json<serde_json::Value>
             (
                 backend.name.clone(),
                 json!({
-                    "url": backend.base_url,
                     "catch_all": backend.catch_all,
                     "native_paths": backend.native_paths,
                     "models": backend.models,
@@ -495,7 +629,7 @@ pub async fn root(State(state): State<Arc<AppState>>) -> Json<serde_json::Value>
         })
         .collect();
     let direct_proxy = if state.default_backend.is_some() {
-        "anything else (e.g. GET /api/tags, POST /api/pull) — forwarded to the default (Ollama) backend".to_string()
+        "read-only Ollama endpoints (e.g. GET /api/tags, POST /api/show) — forwarded to the default (Ollama) backend".to_string()
     } else {
         "no Ollama backend configured — non-inference endpoints return 503".to_string()
     };
@@ -508,8 +642,11 @@ pub async fn root(State(state): State<Arc<AppState>>) -> Json<serde_json::Value>
             "queued inference": [
                 "POST /api/chat (Ollama only)",
                 "POST /api/generate (Ollama only)",
+                "POST /api/embed (Ollama only)",
+                "POST /api/embeddings (Ollama only)",
                 "POST /v1/chat/completions",
-                "POST /v1/completions"
+                "POST /v1/completions",
+                "POST /v1/embeddings"
             ],
             "direct proxy": direct_proxy,
             "health": "GET /health (liveness)",
@@ -541,11 +678,12 @@ mod tests {
     }
 
     #[test]
-    fn strips_connection_specific_headers() {
+    fn strips_connection_specific_and_cookie_headers() {
         let mut headers = HeaderMap::new();
         headers.insert("host", "example.com".parse().unwrap());
         headers.insert("content-length", "12".parse().unwrap());
         headers.insert("transfer-encoding", "chunked".parse().unwrap());
+        headers.insert("cookie", "paddock_dashboard_token=secret".parse().unwrap());
         headers.insert("authorization", "Bearer token".parse().unwrap());
         headers.insert("accept", "application/json".parse().unwrap());
 
@@ -553,6 +691,7 @@ mod tests {
         assert!(!forwarded.contains_key("host"));
         assert!(!forwarded.contains_key("content-length"));
         assert!(!forwarded.contains_key("transfer-encoding"));
+        assert!(!forwarded.contains_key("cookie"));
         assert!(forwarded.contains_key("authorization"));
         assert!(forwarded.contains_key("accept"));
     }

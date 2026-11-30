@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Instant;
@@ -45,6 +45,7 @@ impl std::fmt::Debug for SharedResponseInner {
 enum SharedState {
     Pending,
     Completed(Response),
+    Aborted,
 }
 
 impl std::fmt::Debug for SharedState {
@@ -52,6 +53,7 @@ impl std::fmt::Debug for SharedState {
         match self {
             SharedState::Pending => f.write_str("Pending"),
             SharedState::Completed(_) => f.write_str("Completed"),
+            SharedState::Aborted => f.write_str("Aborted"),
         }
     }
 }
@@ -73,7 +75,7 @@ impl SharedResponse {
     }
 
     /// Completes the slot with a response. No-op if the slot is already
-    /// completed (the first completion wins).
+    /// completed or aborted (the first resolution wins).
     pub(crate) fn complete(&self, response: Response) {
         let mut guard = self
             .inner
@@ -83,6 +85,38 @@ impl SharedResponse {
         if matches!(*guard, SharedState::Pending) {
             *guard = SharedState::Completed(response);
             self.inner.notify.notify_waiters();
+        }
+    }
+
+    /// Marks the slot as aborted (e.g. client disconnected while waiting).
+    pub(crate) fn abort(&self) {
+        let mut guard = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if matches!(*guard, SharedState::Pending) {
+            *guard = SharedState::Aborted;
+            self.inner.notify.notify_waiters();
+        }
+    }
+
+    /// Resolves as soon as the slot leaves the `Pending` state (either
+    /// completed by an admin cancellation or aborted by a client disconnect).
+    pub(crate) async fn closed(&self) {
+        loop {
+            let notified = self.inner.notify.notified();
+            {
+                let guard = self
+                    .inner
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if !matches!(*guard, SharedState::Pending) {
+                    return;
+                }
+            }
+            notified.await;
         }
     }
 
@@ -161,8 +195,13 @@ pub struct ModelQueue {
     sem: Arc<Semaphore>,
     /// Jobs currently waiting in the queue.
     depth: AtomicUsize,
+    /// Jobs popped by the dispatcher that are currently waiting for semaphore slots.
+    dispatching: AtomicUsize,
     /// Jobs currently being served upstream (response stream not yet complete).
     active: AtomicUsize,
+    /// True once this queue has been evicted while idle; its dispatcher task
+    /// exits on the next wakeup.
+    closed: AtomicBool,
     /// Jobs accepted into the queue since startup.
     enqueued: AtomicU64,
     /// Jobs forwarded to a backend since startup.
@@ -182,7 +221,9 @@ impl ModelQueue {
             notified: Notify::new(),
             sem: Arc::new(Semaphore::new(concurrency.max(1))),
             depth: AtomicUsize::new(0),
+            dispatching: AtomicUsize::new(0),
             active: AtomicUsize::new(0),
+            closed: AtomicBool::new(false),
             enqueued: AtomicU64::new(0),
             served: AtomicU64::new(0),
             cancelled: AtomicU64::new(0),
@@ -190,22 +231,51 @@ impl ModelQueue {
         }
     }
 
-    /// Pushes a job unless the queue already holds `max_depth` waiting requests.
+    /// Pushes a job unless the queue is closed or already holds `max_depth`
+    /// waiting requests.
     pub fn try_push(&self, job: Job, max_depth: usize) -> bool {
         {
             let mut queue = self
                 .queue
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if queue.len() >= max_depth {
+            if self.closed.load(Ordering::SeqCst) || queue.len() >= max_depth {
                 return false;
             }
             queue.push_back(job);
+            self.enqueued.fetch_add(1, Ordering::SeqCst);
+            self.depth.fetch_add(1, Ordering::SeqCst);
         }
-        self.enqueued.fetch_add(1, Ordering::SeqCst);
-        self.depth.fetch_add(1, Ordering::SeqCst);
         self.notified.notify_one();
         true
+    }
+
+    /// Atomically marks the queue closed and signals its dispatcher to exit if
+    /// and only if no jobs are waiting, dispatching, or actively streaming.
+    pub(crate) fn try_close_if_idle(&self) -> bool {
+        let queue = self
+            .queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !queue.is_empty()
+            || self.depth.load(Ordering::SeqCst) != 0
+            || self.dispatching.load(Ordering::SeqCst) != 0
+            || self.active.load(Ordering::SeqCst) != 0
+        {
+            return false;
+        }
+        self.closed.store(true, Ordering::SeqCst);
+        drop(queue);
+        self.notified.notify_one();
+        true
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn served_count(&self) -> u64 {
+        self.served.load(Ordering::SeqCst)
     }
 
     pub fn depth(&self) -> usize {
@@ -298,53 +368,83 @@ pub fn spawn_dispatcher(state: Arc<AppState>, queue: Arc<ModelQueue>) {
                     .queue
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                q.pop_front()
+                match q.pop_front() {
+                    Some(job) => {
+                        queue.dispatching.fetch_add(1, Ordering::SeqCst);
+                        queue.depth.fetch_sub(1, Ordering::SeqCst);
+                        Some(job)
+                    }
+                    None => None,
+                }
             };
             let job = match maybe_job {
                 Some(job) => job,
                 None => {
+                    if queue.is_closed() {
+                        tracing::debug!(model = %queue.name, "idle queue evicted; dispatcher stopping");
+                        break;
+                    }
                     notified.await;
                     continue;
                 }
             };
-            queue.depth.fetch_sub(1, Ordering::SeqCst);
 
-            // Jobs sit in the FIFO queue while the admin can cancel them;
-            // if the entry is already gone the job was cancelled while it
-            // waited in the queue — drop it immediately.
+            // Jobs sit in the FIFO queue while the admin can cancel them (or
+            // the client can disconnect); if the entry is already gone, drop
+            // it immediately.
             if !state.has_pending(job.id) {
+                queue.dispatching.fetch_sub(1, Ordering::SeqCst);
                 tracing::debug!(id = job.id, "job was cancelled while waiting in queue");
                 continue;
             }
 
             let remaining = job.deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
+                queue.dispatching.fetch_sub(1, Ordering::SeqCst);
                 reject_wait_timeout(&state, job);
                 continue;
             }
 
             // Global cap first, then the per-model cap; both waits are
-            // deadline-bounded so a job can never wait past its deadline
-            // while acquiring slots.
-            let global =
-                match tokio::time::timeout(remaining, state.global_sem.clone().acquire_owned())
-                    .await
-                {
-                    Ok(Ok(permit)) => permit,
-                    _ => {
-                        reject_wait_timeout(&state, job);
-                        continue;
+            // deadline-bounded and also wake immediately if the job is
+            // cancelled by an admin or aborted by a client disconnect.
+            let global = tokio::select! {
+                res = tokio::time::timeout(remaining, state.global_sem.clone().acquire_owned()) => {
+                    match res {
+                        Ok(Ok(permit)) => permit,
+                        _ => {
+                            queue.dispatching.fetch_sub(1, Ordering::SeqCst);
+                            reject_wait_timeout(&state, job);
+                            continue;
+                        }
                     }
-                };
-            let model = match tokio::time::timeout(
-                job.deadline.saturating_duration_since(Instant::now()),
-                queue.sem.clone().acquire_owned(),
-            )
-            .await
-            {
-                Ok(Ok(permit)) => permit,
-                _ => {
-                    reject_wait_timeout(&state, job);
+                }
+                _ = job.respond.closed() => {
+                    queue.dispatching.fetch_sub(1, Ordering::SeqCst);
+                    state.take_pending(job.id);
+                    tracing::debug!(id = job.id, "job cancelled or client disconnected while waiting for global slot");
+                    continue;
+                }
+            };
+
+            let remaining_model = job.deadline.saturating_duration_since(Instant::now());
+            let model = tokio::select! {
+                res = tokio::time::timeout(remaining_model, queue.sem.clone().acquire_owned()) => {
+                    match res {
+                        Ok(Ok(permit)) => permit,
+                        _ => {
+                            drop(global);
+                            queue.dispatching.fetch_sub(1, Ordering::SeqCst);
+                            reject_wait_timeout(&state, job);
+                            continue;
+                        }
+                    }
+                }
+                _ = job.respond.closed() => {
+                    drop(global);
+                    queue.dispatching.fetch_sub(1, Ordering::SeqCst);
+                    state.take_pending(job.id);
+                    tracing::debug!(id = job.id, "job cancelled or client disconnected while waiting for model slot");
                     continue;
                 }
             };
@@ -353,11 +453,13 @@ pub fn spawn_dispatcher(state: Arc<AppState>, queue: Arc<ModelQueue>) {
             // discard it (the permits drop, releasing the slots). The admin
             // already completed the response via the registry.
             let Some(_committed) = state.take_pending(job.id) else {
+                queue.dispatching.fetch_sub(1, Ordering::SeqCst);
                 tracing::debug!(id = job.id, "job cancelled while waiting for slots");
                 continue;
             };
 
             queue.active.fetch_add(1, Ordering::SeqCst);
+            queue.dispatching.fetch_sub(1, Ordering::SeqCst);
             state.metrics.active.fetch_add(1, Ordering::SeqCst);
             let wait_ms = (Instant::now() - job.enqueued_at).as_millis();
             queue.record_wait_and_served(wait_ms);
@@ -631,5 +733,15 @@ mod tests {
         assert!(queue.try_push(test_job(), 2));
         assert!(!queue.try_push(test_job(), 2));
         assert_eq!(queue.depth(), 2);
+    }
+
+    #[test]
+    fn try_close_if_idle_closes_only_empty_queue() {
+        let queue = ModelQueue::new("test".into(), "ollama".into(), 1);
+        assert!(queue.try_push(test_job(), 2));
+        assert!(!queue.try_close_if_idle());
+        assert!(queue.remove_waiting_job(1).is_some());
+        assert!(queue.try_close_if_idle());
+        assert!(!queue.try_push(test_job(), 2));
     }
 }

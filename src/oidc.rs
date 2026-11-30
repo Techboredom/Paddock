@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use axum::body::Body;
 use axum::extract::{Query, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 
@@ -30,6 +30,7 @@ use openidconnect::{
     PkceCodeChallenge, RedirectUrl, Scope, TokenResponse,
 };
 
+use crate::auth::{constant_time_eq, should_use_secure_cookie, token_cookie_clear};
 use crate::config::OidcConfig;
 use crate::state::AppState;
 
@@ -42,6 +43,10 @@ pub(crate) const PENDING_COOKIE: &str = "paddock_oidc_pending";
 /// Cookie lifetime for the pending cookie (state + nonce + PKCE verifier):
 /// a few minutes is plenty to move through the provider's authorize page.
 const PENDING_COOKIE_MAX_AGE: u64 = 10 * 60;
+
+/// Maximum number of concurrent in-memory OIDC sessions before the oldest
+/// expiring session is evicted.
+const MAX_SESSIONS: usize = 1024;
 
 /// How long the discovery document is cached before we re-fetch it (JWKS
 /// rotation, issuer configuration changes).
@@ -69,10 +74,12 @@ impl AdditionalClaims for PaddockClaims {}
 
 /// A single in-memory session (browser cookie).
 #[derive(Clone, Debug)]
-#[allow(dead_code)] // fields are used by the future RBAC layer (see the user-model plan)
 pub(crate) struct Session {
+    #[allow(dead_code)]
     pub subject: String,
+    #[allow(dead_code)]
     pub email: Option<String>,
+    #[allow(dead_code)]
     pub name: Option<String>,
     /// `admin`, `operator` or `viewer`.
     pub role: String,
@@ -80,7 +87,7 @@ pub(crate) struct Session {
 }
 
 /// In-memory session store. Sessions die on restart; this is a deliberate
-/// choice for a single-node ops tool.
+/// choice for a single-node ops tool. Bounded to [`MAX_SESSIONS`].
 #[derive(Default)]
 pub(crate) struct SessionStore {
     map: Mutex<HashMap<String, Session>>,
@@ -89,10 +96,24 @@ pub(crate) struct SessionStore {
 impl SessionStore {
     pub(crate) fn mint(&self, session: Session) -> String {
         let id = random_token();
-        self.map
+        let mut map = self
+            .map
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(id.clone(), session);
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let now = Instant::now();
+        map.retain(|_, existing| existing.expires_at > now);
+        while map.len() >= MAX_SESSIONS {
+            if let Some(oldest_key) = map
+                .iter()
+                .min_by_key(|(_, s)| s.expires_at)
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest_key);
+            } else {
+                break;
+            }
+        }
+        map.insert(id.clone(), session);
         id
     }
 
@@ -229,8 +250,11 @@ fn pending_cookie_value(state: &str, nonce: &str, pkce_verifier: &str) -> String
     format!("{state}:{nonce}:{pkce_verifier}")
 }
 
-fn pending_cookie_header(value: &str) -> String {
-    format!("{PENDING_COOKIE}={value}; Max-Age={PENDING_COOKIE_MAX_AGE}; HttpOnly; Path=/; SameSite=Lax")
+fn pending_cookie_header(value: &str, secure: bool) -> String {
+    let secure_attr = if secure { "; Secure" } else { "" };
+    format!(
+        "{PENDING_COOKIE}={value}; Max-Age={PENDING_COOKIE_MAX_AGE}; HttpOnly; Path=/dashboard; SameSite=Lax{secure_attr}"
+    )
 }
 
 fn parse_pending_cookie(value: &str) -> Option<(String, String, String)> {
@@ -246,7 +270,7 @@ fn parse_pending_cookie(value: &str) -> Option<(String, String, String)> {
 
 /// `GET /dashboard/auth/login` — redirects the browser to the provider's
 /// authorize endpoint.
-pub(crate) async fn oidc_login(State(state): State<Arc<AppState>>) -> Response {
+pub(crate) async fn oidc_login(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     let Some(runtime) = &state.oidc_runtime else {
         return not_found();
     };
@@ -272,11 +296,11 @@ pub(crate) async fn oidc_login(State(state): State<Arc<AppState>>) -> Response {
     }
     let (authorize_url, csrf_state, nonce) = builder.set_pkce_challenge(pkce_challenge).url();
 
-    let cookie = pending_cookie_header(&pending_cookie_value(
-        csrf_state.secret(),
-        nonce.secret(),
-        pkce_verifier.secret(),
-    ));
+    let secure = should_use_secure_cookie(&state, &headers);
+    let cookie = pending_cookie_header(
+        &pending_cookie_value(csrf_state.secret(), nonce.secret(), pkce_verifier.secret()),
+        secure,
+    );
 
     Response::builder()
         .status(StatusCode::SEE_OTHER)
@@ -426,31 +450,58 @@ pub(crate) async fn oidc_callback(
         "OIDC login succeeded"
     );
 
+    let secure = should_use_secure_cookie(&state, &headers);
     Response::builder()
         .status(StatusCode::SEE_OTHER)
         .header(header::LOCATION, "/dashboard")
         .header(
             header::SET_COOKIE,
-            session_cookie(&session_id, runtime.config.session_ttl_secs),
+            session_cookie(&session_id, runtime.config.session_ttl_secs, secure),
         )
-        .header(header::SET_COOKIE, pending_cookie_clear())
+        .header(header::SET_COOKIE, pending_cookie_clear(secure))
         .body(Body::empty())
         .expect("login success response")
 }
 
-/// `GET /dashboard/auth/logout` — drops the session and clears the cookie.
+/// `GET` / `POST /dashboard/auth/logout` — drops the session and clears all
+/// dashboard authentication cookies.
 pub(crate) async fn oidc_logout(
     State(state): State<Arc<AppState>>,
+    method: Method,
     headers: HeaderMap,
 ) -> Response {
+    // Reject cross-site GET navigation (Logout CSRF protection).
+    if method == Method::GET {
+        let is_cross_site = headers
+            .get("sec-fetch-site")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|site| site.eq_ignore_ascii_case("cross-site"));
+        if is_cross_site {
+            return (
+                StatusCode::BAD_REQUEST,
+                axum::Json(serde_json::json!({
+                    "error": "cross-site GET logout rejected; use POST or same-origin navigation",
+                })),
+            )
+                .into_response();
+        }
+    }
+
     if let Some(id) = read_cookie(&headers, SESSION_COOKIE) {
         state.sessions.delete(&id);
     }
+    let secure = should_use_secure_cookie(&state, &headers);
+    let login_location = if state.oidc_runtime.is_some() {
+        "/dashboard/auth/login"
+    } else {
+        crate::auth::LOGIN_PATH
+    };
     Response::builder()
         .status(StatusCode::SEE_OTHER)
-        .header(header::LOCATION, "/dashboard/auth/login")
-        .header(header::SET_COOKIE, session_cookie_clear())
-        .header(header::SET_COOKIE, pending_cookie_clear())
+        .header(header::LOCATION, login_location)
+        .header(header::SET_COOKIE, session_cookie_clear(secure))
+        .header(header::SET_COOKIE, pending_cookie_clear(secure))
+        .header(header::SET_COOKIE, token_cookie_clear(secure))
         .body(Body::empty())
         .expect("logout response")
 }
@@ -465,32 +516,21 @@ pub(crate) fn session_for_request(
     Some((id, session))
 }
 
-fn session_cookie(session_id: &str, max_age: u64) -> String {
-    format!("{SESSION_COOKIE}={session_id}; HttpOnly; Path=/; SameSite=Lax; Max-Age={max_age}")
+fn session_cookie(session_id: &str, max_age: u64, secure: bool) -> String {
+    let secure_attr = if secure { "; Secure" } else { "" };
+    format!(
+        "{SESSION_COOKIE}={session_id}; HttpOnly; Path=/dashboard; SameSite=Lax; Max-Age={max_age}{secure_attr}"
+    )
 }
 
-fn session_cookie_clear() -> String {
-    format!("{SESSION_COOKIE}=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0")
+fn session_cookie_clear(secure: bool) -> String {
+    let secure_attr = if secure { "; Secure" } else { "" };
+    format!("{SESSION_COOKIE}=; HttpOnly; Path=/dashboard; SameSite=Lax; Max-Age=0{secure_attr}")
 }
 
-fn pending_cookie_clear() -> String {
-    format!("{PENDING_COOKIE}=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0")
-}
-
-/// Constant-time comparison without pulling in a crate. Compares the length
-/// first and then the bytes (the value being compared, state, is not
-/// secret).
-fn constant_time_eq(left: &str, right: &str) -> bool {
-    let left = left.as_bytes();
-    let right = right.as_bytes();
-    if left.len() != right.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (a, b) in left.iter().zip(right.iter()) {
-        diff |= a ^ b;
-    }
-    diff == 0
+fn pending_cookie_clear(secure: bool) -> String {
+    let secure_attr = if secure { "; Secure" } else { "" };
+    format!("{PENDING_COOKIE}=; HttpOnly; Path=/dashboard; SameSite=Lax; Max-Age=0{secure_attr}")
 }
 
 fn not_found() -> Response {
