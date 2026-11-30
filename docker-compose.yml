@@ -22,6 +22,16 @@ services:
       # Dashboard auth (optional): guard /dashboard and /dashboard/api/*.
       # Unset = dashboard is unauthenticated; keep the port on a trusted network.
       # PADDOCK_DASHBOARD_TOKEN: "change-me-at-least-16-chars"
+      #
+      # OIDC (Keycloak) dashboard auth (optional, takes precedence as the
+      # browser-facing login; the shared token remains as a break-glass path):
+      # PADDOCK_OIDC_ISSUER_URL: "https://keycloak.example.com/realms/paddock"
+      # PADDOCK_OIDC_CLIENT_ID: "paddock"
+      # PADDOCK_OIDC_CLIENT_SECRET: "change-me"  # optional for public clients
+      # PADDOCK_OIDC_REDIRECT_URI: "http://localhost:8080/dashboard/auth/callback"
+      # PADDOCK_OIDC_ADMIN_GROUP: "paddock-admin"
+      # PADDOCK_OIDC_OPERATOR_GROUP: "paddock-operator"
+      # PADDOCK_OIDC_SESSION_TTL_SECS: "28800"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     restart: unless-stopped

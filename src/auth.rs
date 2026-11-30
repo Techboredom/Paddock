@@ -1,13 +1,18 @@
 //! Dashboard authentication.
 //!
-//! The dashboard and its JSON API are ops surfaces. When `PADDOCK_DASHBOARD_TOKEN`
-//! is set, they are guarded by a single shared token: either an
-//! `Authorization: Bearer <token>` header (API clients) or a
-//! `paddock_dashboard_token` cookie set by the login page (browsers).
-//! When unset, the dashboard is unauthenticated (the default).
+//! The dashboard and its JSON API are ops surfaces. There are two ways in:
 //!
-//! The login page and its submit endpoint are public; everything else under
-//! `/dashboard` requires the token.
+//! - **OIDC (Keycloak)** when `PADDOCK_OIDC_ISSUER_URL` is set — the
+//!   browser goes through an authorization-code + PKCE flow and later
+//!   presents an in-memory session cookie. API clients use
+//!   `Authorization: Bearer <token>`, where `<token>` is the shared token.
+//! - **Shared token** (`PADDOCK_DASHBOARD_TOKEN`) — a break-glass admin
+//!   fallback that always works, even when the OIDC provider is unreachable.
+//!
+//! When neither is configured, the dashboard is unauthenticated (the default).
+//!
+//! The login page, the OIDC login/callback/logout endpoints are public;
+//! everything else under `/dashboard` requires authentication.
 
 use std::sync::Arc;
 
@@ -24,8 +29,14 @@ use crate::state::AppState;
 
 /// Name of the cookie that carries the dashboard token for browsers.
 const COOKIE_NAME: &str = "paddock_dashboard_token";
-/// The public login page.
+/// The public token login page.
 pub(crate) const LOGIN_PATH: &str = "/dashboard/login";
+/// The public OIDC flow paths.
+const OIDC_PATHS: [&str; 3] = [
+    "/dashboard/auth/login",
+    "/dashboard/auth/callback",
+    "/dashboard/auth/logout",
+];
 
 fn read_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
     let cookie = headers.get(header::COOKIE)?.to_str().ok()?;
@@ -50,30 +61,40 @@ fn bearer_token(headers: &HeaderMap) -> Option<String> {
     }
 }
 
-/// True when the request presents the configured dashboard token. An unset
-/// token means the dashboard is unauthenticated.
+/// True when the request is authenticated: either via the shared token (the
+/// break-glass admin path) or via a valid OIDC session. When neither is
+/// configured the dashboard is unauthenticated.
 fn is_authorized(state: &AppState, headers: &HeaderMap) -> bool {
-    let Some(expected) = state.dashboard_token.as_ref() else {
+    // Shared token (break-glass): always valid when configured.
+    if let Some(expected) = state.dashboard_token.as_ref() {
+        let via_cookie = read_cookie(headers, COOKIE_NAME).as_deref() == Some(expected.as_str());
+        let via_header = bearer_token(headers).as_deref() == Some(expected.as_str());
+        if via_cookie || via_header {
+            return true;
+        }
+    }
+    // OIDC session.
+    if state.oidc_runtime.is_some() && crate::oidc::session_for_request(state, headers).is_some() {
         return true;
-    };
-    let via_cookie = read_cookie(headers, COOKIE_NAME).as_deref() == Some(expected.as_str());
-    let via_header = bearer_token(headers).as_deref() == Some(expected.as_str());
-    via_cookie || via_header
+    }
+    // Neither configured → open.
+    state.dashboard_token.is_none() && state.oidc_runtime.is_none()
 }
 
-/// Middleware guarding `/dashboard/*` (except the login page).
+/// Middleware guarding `/dashboard/*` (except the public login/auth paths).
 pub async fn require_dashboard_auth(
     State(state): State<Arc<AppState>>,
     request: Request,
     next: Next,
 ) -> Response {
-    if request.uri().path() == LOGIN_PATH {
+    let path = request.uri().path().to_string();
+    if path == LOGIN_PATH || OIDC_PATHS.contains(&path.as_str()) {
         return next.run(request).await;
     }
     if is_authorized(&state, request.headers()) {
         return next.run(request).await;
     }
-    if request.uri().path().starts_with("/dashboard/api/") {
+    if path.starts_with("/dashboard/api/") {
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": "dashboard authentication required" })),
@@ -81,9 +102,14 @@ pub async fn require_dashboard_auth(
             .into_response();
     }
     // Browser traffic: send the user to the login page.
+    let location = if state.oidc_runtime.is_some() {
+        "/dashboard/auth/login"
+    } else {
+        LOGIN_PATH
+    };
     Response::builder()
         .status(StatusCode::SEE_OTHER)
-        .header(header::LOCATION, LOGIN_PATH)
+        .header(header::LOCATION, location)
         .body(Body::empty())
         .expect("login redirect response")
 }

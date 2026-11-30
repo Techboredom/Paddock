@@ -79,6 +79,7 @@ fn test_config(addr: SocketAddr) -> Config {
         wait_timeout: Duration::from_secs(30),
         upstream_timeout: Duration::from_secs(30),
         dashboard_token: None,
+        oidc: None,
     }
 }
 

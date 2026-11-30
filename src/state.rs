@@ -122,6 +122,10 @@ pub struct AppState {
     /// dispatcher). Backs the dashboard's job listing and cancellation.
     pending: Mutex<HashMap<u64, PendingJob>>,
     models: Mutex<HashMap<String, Arc<ModelQueue>>>,
+    /// OIDC runtime (Keycloak) for the dashboard. `None` when OIDC is disabled.
+    pub(crate) oidc_runtime: Option<crate::oidc::OidcRuntime>,
+    /// In-memory sessions issued by the OIDC flow.
+    pub(crate) sessions: crate::oidc::SessionStore,
 }
 
 impl AppState {
@@ -177,6 +181,8 @@ impl AppState {
             next_job_id: AtomicU64::new(1),
             pending: Mutex::new(HashMap::new()),
             models: Mutex::new(HashMap::new()),
+            oidc_runtime: cfg.oidc.clone().map(crate::oidc::OidcRuntime::new),
+            sessions: crate::oidc::SessionStore::default(),
         }
     }
 

@@ -33,6 +33,33 @@ pub struct Config {
     /// Optional token required to reach the dashboard (`/dashboard`,
     /// `/dashboard/api/*`). `None` means the dashboard is unauthenticated.
     pub dashboard_token: Option<String>,
+    /// Optional OIDC (Keycloak) authentication for the dashboard.
+    /// `None` means OIDC is disabled and the dashboard uses the shared token
+    /// only.
+    pub oidc: Option<OidcConfig>,
+}
+
+/// Optional OIDC configuration (Keycloak or any OIDC-compliant provider).
+#[derive(Clone, Debug)]
+pub struct OidcConfig {
+    /// Base URL of the OIDC issuer, e.g. `http://keycloak.example.com/realms/paddock`.
+    pub issuer_url: String,
+    /// Client identifier registered in the provider.
+    pub client_id: String,
+    /// Client secret for a confidential client. `None` for a public client
+    /// (PKCE is still used).
+    pub client_secret: Option<String>,
+    /// Absolute callback URL that the provider may redirect to. Must match
+    /// the provider's "Valid redirect URIs" exactly.
+    pub redirect_uri: String,
+    /// Keycloak group that grants the `admin` role (default `paddock-admin`).
+    pub admin_group: String,
+    /// Keycloak group that grants the `operator` role (default `paddock-operator`).
+    pub operator_group: String,
+    /// Scopes to request, e.g. `["openid", "profile", "email"]`.
+    pub scopes: Vec<String>,
+    /// Session lifetime in seconds (default 8 hours).
+    pub session_ttl_secs: u64,
 }
 
 /// A model server Paddock can queue jobs against.
@@ -101,11 +128,68 @@ impl Config {
                 600,
             ),
             dashboard_token: env_opt_str("PADDOCK_DASHBOARD_TOKEN", None),
+            oidc: read_oidc_config()?,
         };
         validate_backend_config(&cfg)?;
         validate_dashboard_token(&cfg)?;
+        validate_oidc(&cfg)?;
         Ok(cfg)
     }
+}
+
+/// Reads the optional OIDC configuration. Returns `None` when the issuer
+/// URL is unset; otherwise requires `client_id` and `redirect_uri`.
+fn read_oidc_config() -> Result<Option<OidcConfig>> {
+    let Some(issuer_url) = env_opt_str("PADDOCK_OIDC_ISSUER_URL", None) else {
+        return Ok(None);
+    };
+    let client_id = read_non_empty("PADDOCK_OIDC_CLIENT_ID").ok_or_else(|| {
+        anyhow::anyhow!("PADDOCK_OIDC_CLIENT_ID is required when OIDC is enabled")
+    })?;
+    let redirect_uri = read_non_empty("PADDOCK_OIDC_REDIRECT_URI").ok_or_else(|| {
+        anyhow::anyhow!("PADDOCK_OIDC_REDIRECT_URI is required when OIDC is enabled")
+    })?;
+    let scopes: Vec<String> = read_non_empty("PADDOCK_OIDC_SCOPES")
+        .map(|s| {
+            s.split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .filter(|v: &Vec<String>| !v.is_empty())
+        .unwrap_or_else(|| {
+            vec![
+                "openid".to_string(),
+                "profile".to_string(),
+                "email".to_string(),
+            ]
+        });
+    let oidc = OidcConfig {
+        issuer_url: issuer_url.trim_end_matches('/').to_string(),
+        client_id,
+        client_secret: env_opt_str("PADDOCK_OIDC_CLIENT_SECRET", None),
+        redirect_uri,
+        admin_group: env_str("PADDOCK_OIDC_ADMIN_GROUP", None, "paddock-admin"),
+        operator_group: env_str("PADDOCK_OIDC_OPERATOR_GROUP", None, "paddock-operator"),
+        scopes,
+        session_ttl_secs: env_usize("PADDOCK_OIDC_SESSION_TTL_SECS", None, 8 * 60 * 60) as u64,
+    };
+    Ok(Some(oidc))
+}
+
+fn validate_oidc(cfg: &Config) -> Result<()> {
+    if let Some(oidc) = &cfg.oidc {
+        if !is_http_url(&oidc.issuer_url) {
+            bail!("PADDOCK_OIDC_ISSUER_URL must be an http:// or https:// URL");
+        }
+        if !is_http_url(&oidc.redirect_uri) {
+            bail!("PADDOCK_OIDC_REDIRECT_URI must be an absolute http:// or https:// URL");
+        }
+        if oidc.session_ttl_secs == 0 {
+            bail!("PADDOCK_OIDC_SESSION_TTL_SECS must be at least 1");
+        }
+    }
+    Ok(())
 }
 
 fn read_non_empty(key: &str) -> Option<String> {
@@ -272,6 +356,7 @@ mod tests {
             wait_timeout: Duration::from_secs(120),
             upstream_timeout: Duration::from_secs(600),
             dashboard_token: None,
+            oidc: None,
         }
     }
 

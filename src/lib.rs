@@ -30,10 +30,16 @@
 //! times, token usage, and lets an operator cancel waiting jobs; its JSON API
 //! lives under `/dashboard/api/*`. When `PADDOCK_DASHBOARD_TOKEN` is set the
 //! dashboard is guarded by that token.
+//!
+//! OIDC (Keycloak) authentication for the dashboard is enabled by setting
+//! `PADDOCK_OIDC_ISSUER_URL`, `PADDOCK_OIDC_CLIENT_ID` and
+//! `PADDOCK_OIDC_REDIRECT_URI`. Users authenticate through the provider;
+//! the shared token remains as a break-glass admin fallback that always works.
 
 pub mod auth;
 pub mod config;
 pub mod dashboard;
+pub mod oidc;
 pub mod proxy;
 pub mod queue;
 pub mod state;
@@ -75,6 +81,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/dashboard/login",
             get(auth::login_page).post(auth::login_submit),
         )
+        .route("/dashboard/auth/login", get(oidc::oidc_login))
+        .route("/dashboard/auth/callback", get(oidc::oidc_callback))
+        .route("/dashboard/auth/logout", get(oidc::oidc_logout))
         .route("/dashboard/api/queues", get(dashboard::queues))
         .route("/dashboard/api/jobs", get(dashboard::jobs))
         .route("/dashboard/api/jobs/{id}", delete(dashboard::cancel_job))

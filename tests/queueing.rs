@@ -67,6 +67,7 @@ fn test_config(addr: SocketAddr, global: usize, model: usize, max_queue: usize) 
         wait_timeout: Duration::from_secs(30),
         upstream_timeout: Duration::from_secs(30),
         dashboard_token: None,
+        oidc: None,
     }
 }
 

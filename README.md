@@ -157,6 +157,14 @@ Everything is configured via environment variables:
 | `PADDOCK_QUEUE_WAIT_TIMEOUT_SECS` | `120` | Max time a request may wait in the queue before `504`. |
 | `PADDOCK_UPSTREAM_TIMEOUT_SECS` | `600` | Hard deadline for a single backend request. |
 | `PADDOCK_DASHBOARD_TOKEN` | unset | Token required to reach the dashboard and its API (`/dashboard`, `/dashboard/api/*`). **At least 16 characters** (`A-Za-z0-9_-` only); unset = dashboard is unauthenticated. |
+| `PADDOCK_OIDC_ISSUER_URL` | unset | OIDC provider URL (e.g. `https://keycloak.example.com/realms/paddock`). Enabled when set. |
+| `PADDOCK_OIDC_CLIENT_ID` | unset | OIDC client id. Required when OIDC is enabled. |
+| `PADDOCK_OIDC_CLIENT_SECRET` | unset | OIDC client secret. Optional — omitted for public (PKCE-only) clients such as a browser-based SPA. |
+| `PADDOCK_OIDC_REDIRECT_URI` | unset | Redirect URI registered with the provider. Required when OIDC is enabled (e.g. `http://paddock.internal:8080/dashboard/auth/callback`). |
+| `PADDOCK_OIDC_SCOPES` | `openid,profile,email` | Comma-separated scopes requested at login (`openid` is added automatically). |
+| `PADDOCK_OIDC_ADMIN_GROUP` | `paddock-admin` | Keycloak group mapped to the `admin` role. |
+| `PADDOCK_OIDC_OPERATOR_GROUP` | `paddock-operator` | Keycloak group mapped to the `operator` role. |
+| `PADDOCK_OIDC_SESSION_TTL_SECS` | `28800` (8h) | OIDC session lifetime in seconds. |
 | `RUST_LOG` | `info,paddock=debug` | Log filter (e.g. `debug`, `paddock=trace`). |
 
 The legacy `PADDOK_*` spellings are still honored (with a warning logged) for
@@ -168,21 +176,46 @@ bounds the whole upstream request, including the streaming body — long-running
 
 ### Dashboard authentication
 
-The dashboard is an internal ops surface. When `PADDOCK_DASHBOARD_TOKEN` is
-set (at least 16 characters, letters/digits/`-`/`_`), everything under
-`/dashboard` — the page, the JSON API, and job cancellation — requires the
-token. Two ways in:
+The dashboard is an internal ops surface. There are two ways in:
 
-- **Browsers** — open `/dashboard`, get redirected to a login page, enter the
-  token; Paddock sets an `HttpOnly; SameSite=Lax` cookie (`paddock_dashboard_token`)
-  and redirects back. See `/dashboard/login`.
-- **API clients** — send `Authorization: Bearer <token>`.
+- **OIDC (Keycloak)** when `PADDOCK_OIDC_ISSUER_URL` is set. The browser
+  goes through an authorization-code + PKCE flow: Paddock redirects to the
+  provider's authorize endpoint (`/dashboard/auth/login`), the provider
+  redirects back to `/dashboard/auth/callback`, and Paddock verifies the
+  ID token (signature, nonce, expiry, issuer) and issues an in-memory
+  session cookie (`paddock_oidc_session`). Roles come from the user's
+  Keycloak group membership (read from the userinfo endpoint, mapped to
+  `admin`/`operator`/`viewer`). Log out at `/dashboard/auth/logout`.
+- **Shared token** (`PADDOCK_DASHBOARD_TOKEN`) when set — a break-glass admin
+  fallback that always works, even when the OIDC provider is unreachable:
+  **Browsers** — open `/dashboard`, get redirected to `/dashboard/login`,
+  enter the token; Paddock sets an `HttpOnly; SameSite=Lax` cookie
+  (`paddock_dashboard_token`) and redirects back. **API clients** — send
+  `Authorization: Bearer <token>`.
 
-When the variable is unset (the default), the dashboard is unauthenticated —
-do not expose the port to untrusted networks in that case. The dashboard
-routes get no permissive CORS, so browsers cannot read them cross-origin;
-the rest of the proxy keeps permissive CORS. `/metrics` and `/ready` remain
-unauthenticated either way — treat the port as internal.
+When neither is configured (the default), the dashboard is unauthenticated —
+do not expose the port to untrusted networks in that case. OIDC sessions are
+in-memory and die on restart; that is deliberate for a single-node ops tool.
+The role is logged on successful login (`subject`, `email`, `role`) but is not
+yet enforced per-route — the dashboard currently grants any authenticated
+user the same access; per-role authorization is tracked in
+`docs/user-model-plan.md`. The dashboard routes get no permissive CORS, so
+browsers cannot read them cross-origin; the rest of the proxy keeps
+permissive CORS. `/metrics` and `/ready` remain unauthenticated either way —
+treat the port as internal.
+
+#### Keycloak setup
+
+1. Create a client in the realm (openid-connect, **confidential** or
+   **public** with PKCE).
+2. Add `http://<host>:<port>/dashboard/auth/callback` to its Valid Redirect
+   URIs.
+3. Add the `groups` claim to the userinfo response (e.g. via a **Group
+   Membership** protocol mapper) if you want role mapping from groups.
+4. Set the `PADDOCK_OIDC_*` variables above. For the common case of a
+   confidential client, also set `PADDOCK_OIDC_CLIENT_SECRET`.
+
+Verified roles are logged on successful login (`subject`, `email`, `role`).
 
 - `GET /health` — liveness probe; always `200` while the proxy is serving,
   with no upstream probe. Safe for frequent use.

@@ -49,6 +49,7 @@ fn token_config(addr: SocketAddr, token: Option<&str>) -> Config {
         wait_timeout: Duration::from_secs(30),
         upstream_timeout: Duration::from_secs(30),
         dashboard_token: token.map(|t| t.to_string()),
+        oidc: None,
     }
 }
 
