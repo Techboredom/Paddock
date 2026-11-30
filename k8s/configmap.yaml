@@ -14,8 +14,8 @@ data:
   PADDOCK_UPSTREAM_TIMEOUT_SECS: "600"
   # Backends (at least one of the following, and Ollama optional):
   # OLLAMA_URL: "http://ollama.internal:11434"
-  # PADDOCK_VLLM_URL: "http://vllm.internal:8000"
-  # PADDOCK_VLLM_MODELS: "qwen3-32b,deepseek-v3"
+  PADDOCK_VLLM_URL: "http://10.106.94.118:8000"
+  PADDOCK_VLLM_MODELS: "inkling-2-mini"
   # PADDOCK_CPP_URL: "http://cpp.internal:8080"
   # PADDOCK_CPP_MODELS: "llama-70b"
   # OIDC (Keycloak) — uncomment to enable; see README.md.

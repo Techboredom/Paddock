@@ -40,7 +40,7 @@ spec:
           # The image pushed by the Forgejo build (see
           # .forgejo/workflows/build.yml). Pin a sha/digest tag, not latest.
           image: ctr.int.techboredom.com:8443/paddock/paddock-server:latest
-          imagePullPolicy: IfNotPresent
+          imagePullPolicy: Always
           ports:
             - name: http
               containerPort: 8080
