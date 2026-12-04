@@ -131,6 +131,9 @@ fn required_role(path: &str, method: &Method) -> Role {
     if path == "/dashboard/api/users" || path.starts_with("/dashboard/api/users/") {
         return Role::Admin;
     }
+    if path.starts_with("/dashboard/api/admin/") {
+        return Role::Admin;
+    }
     // API keys — any authenticated session; ownership enforced in the handler.
     if path == "/dashboard/api/keys" || path.starts_with("/dashboard/api/keys/") {
         return Role::Viewer;

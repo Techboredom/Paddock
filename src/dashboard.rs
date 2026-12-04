@@ -160,6 +160,17 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
     <div id="keys-status" class="empty"></div>
   </section>
 
+  <section id="admin-keys-section" style="display:none">
+    <h2>Admin — all API keys <span class="pill">admin</span></h2>
+    <table>
+      <thead><tr>
+        <th>ID</th><th>Subject</th><th>Created</th><th class="num">Last used</th><th></th>
+      </tr></thead>
+      <tbody id="admin-keys-body"></tbody>
+    </table>
+    <div id="admin-keys-status" class="empty"></div>
+  </section>
+
   <section>
     <h2>Token usage</h2>
     <table>
@@ -308,6 +319,7 @@ async function refresh() {
   refreshUsers();
   refreshPerUser();
   refreshKeys();
+  refreshAdminKeys();
 }
 
 async function refreshPerUser() {
@@ -594,6 +606,68 @@ $("keys-create-form").addEventListener("submit", async (event) => {
   }
 });
 
+async function refreshAdminKeys() {
+  const section = $("admin-keys-section");
+  try {
+    const res = await fetch("/dashboard/api/admin/keys");
+    if (res.status === 403 || res.status === 401 || res.status === 409) {
+      section.style.display = "none";
+      return;
+    }
+    if (!res.ok) throw new Error(await res.text() || ("HTTP " + res.status));
+    const data = await res.json();
+    section.style.display = "block";
+    const body = $("admin-keys-body");
+    body.replaceChildren();
+    if (!data.keys.length) {
+      body.appendChild(emptyRow(5, "No keys in the store"));
+    }
+    for (const k of data.keys) {
+      const tr = document.createElement("tr");
+      const tdId = document.createElement("td");
+      tdId.textContent = k.id;
+      tr.appendChild(tdId);
+      const tdSubject = document.createElement("td");
+      tdSubject.textContent = k.subject;
+      tr.appendChild(tdSubject);
+      const tdCreated = document.createElement("td");
+      tdCreated.textContent = k.created_at;
+      tr.appendChild(tdCreated);
+      const tdUsed = document.createElement("td");
+      tdUsed.className = "num";
+      tdUsed.textContent = k.last_used_at || "never";
+      tr.appendChild(tdUsed);
+      const tdAction = document.createElement("td");
+      const btn = document.createElement("button");
+      btn.className = "key-revoke";
+      btn.textContent = "Revoke";
+      btn.addEventListener("click", () => revokeAdminKey(k.id, btn));
+      tdAction.appendChild(btn);
+      tr.appendChild(tdAction);
+      body.appendChild(tr);
+    }
+    $("admin-keys-status").textContent = "";
+  } catch (err) {
+    section.style.display = "none";
+  }
+}
+
+async function revokeAdminKey(id, button) {
+  button.disabled = true;
+  button.textContent = "Revoking…";
+  $("admin-keys-status").textContent = "";
+  try {
+    const res = await fetch("/dashboard/api/admin/keys/" + encodeURIComponent(id), { method: "DELETE" });
+    if (!res.ok) throw new Error(await res.text() || ("HTTP " + res.status));
+  } catch (err) {
+    $("admin-keys-status").textContent = "Revoke failed: " + err.message;
+  } finally {
+    button.disabled = false;
+    button.textContent = "Revoke";
+    refreshAdminKeys();
+  }
+}
+
 $("user-create-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   const id = $("user-id").value.trim();
@@ -854,6 +928,72 @@ fn cancelled_response() -> Response {
         StatusCode::GONE,
         "request cancelled by administrator (queue management)",
     )
+}
+
+/// GET /dashboard/api/admin/keys — every key in the store, across all users.
+/// Admin-only (middleware gate + in-handler check). Secrets never appear.
+pub async fn admin_keys_list(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    if let Err(res) = require_admin(&state, &headers) {
+        return res;
+    }
+    let rows = state.api_keys.admin_all();
+    let rows: Vec<serde_json::Value> = rows.iter().map(|r| serde_json::json!({
+        "id": r.id,
+        "subject": r.subject,
+        "email": r.email,
+        "role": r.role,
+        "created_at": r.created_at,
+        "created_by": r.created_by,
+        "last_used_at": r.last_used_at,
+    })).collect();
+    Json(json!({
+        "keys": rows,
+        "in_memory": state.api_keys.mode() == crate::api_keys::KeyMode::InMemory,
+    })).into_response()
+}
+
+/// DELETE /dashboard/api/admin/keys/{id} — revoke any user's key. Admin-only
+/// (middleware gate + in-handler check). Unknown ids return 404.
+pub async fn admin_keys_revoke(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(res) = require_admin(&state, &headers) {
+        return res;
+    }
+    let target = state.api_keys.admin_all().into_iter().find(|r| r.id == id);
+    match target {
+        Some(record) => match state.api_keys.revoke(&record.id) {
+            Ok(true) => {
+                tracing::info!(
+                    actor = ?actor_subject(&state, &headers),
+                    key_id = %record.id,
+                    target = %record.subject,
+                    "api key revoked by admin"
+                );
+                Json(json!({ "deleted": true, "id": record.id })).into_response()
+            }
+            Ok(false) => (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "key not found" })),
+            )
+                .into_response(),
+            Err(err) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": err.to_string() })),
+            )
+                .into_response(),
+        },
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "key not found" })),
+        )
+            .into_response(),
+    }
 }
 
 // ─── Users API (local mode, admin-only) ────────────────────────────────

@@ -314,6 +314,9 @@ in-memory and die on restart; that is deliberate for a single-node ops tool.
 **API keys** (`PADDOCK_KEYS_MASTER_KEY` set): per-user bearer credentials
 for the inference path. Any authenticated user (OIDC or local mode) mints
 their own keys via the dashboard (own-keys card) or `POST /dashboard/api/keys`;
+admins see every key in the dashboard (admin-keys section) via
+`GET /dashboard/api/admin/keys` and can revoke any of them with
+`DELETE /dashboard/api/admin/keys/{id}`;
 the plaintext token
 (`paddock_<id>_<secret>`) is shown exactly once. Keys are attributed per
 user on the inference path (same per-user dashboard view as sessions).

@@ -642,3 +642,132 @@ async fn viewer_session_can_mint_and_use_but_not_see_admin_keys() {
     let viewer_row = snapshot["users"].as_array().unwrap().iter().find(|u| u["subject"] == "viewer").expect("viewer row");
     assert_eq!(viewer_row["requests"].as_u64(), Some(1));
 }
+
+#[tokio::test]
+async fn admin_can_list_and_revoke_keys_across_users() {
+    let tmp = TempDir::new("admin-view");
+    let addr = spawn(ollama_mock()).await;
+    let app = build_router(Arc::new(
+        AppState::new(test_config(addr, tmp.users_file(), tmp.keys_file(), Some(master_key())))
+            .unwrap(),
+    ));
+    let admin_cookie = make_admin(app.clone()).await;
+
+    // Mint admin + viewer keys.
+    let (_admin_id, admin_token) = mint_key(app.clone(), &admin_cookie).await;
+    let (status, _, _) = send(
+        app.clone(),
+        post_with_cookie(
+            "/dashboard/api/users",
+            &admin_cookie,
+            "{\"id\":\"viewer\",\"password\":\"viewer-password-123456\",\"role\":\"viewer\"}",
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (_, headers, _) = send(
+        app.clone(),
+        post_form("/dashboard/login", "username=viewer&password=viewer-password-123456"),
+    )
+    .await;
+    let viewer_cookie = set_cookie(&headers, "paddock_oidc_session").expect("viewer cookie");
+    let (viewer_id, viewer_token) = mint_key(app.clone(), &viewer_cookie).await;
+
+    // Admin lists every key — both users.
+    let (status, _, body) = send(
+        app.clone(),
+        get_with_cookie("/dashboard/api/admin/keys", &admin_cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "admin lists all keys; body={body}");
+    let list: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let subjects: Vec<&str> = list["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["subject"].as_str().unwrap())
+        .collect();
+    assert!(subjects.contains(&"admin"), "admin's key present: {subjects:?}");
+    assert!(subjects.contains(&"viewer"), "viewer's key present: {subjects:?}");
+
+    // The list never leaks secrets.
+    assert!(!body.contains(admin_token.as_str()), "no admin token");
+    assert!(!body.contains(viewer_token.as_str()), "no viewer token");
+
+    // Admin revokes the viewer's key.
+    let (status, _, body) = send(
+        app.clone(),
+        delete_with_cookie(&format!("/dashboard/api/admin/keys/{viewer_id}"), &admin_cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "admin revokes; body={body}");
+
+    // The viewer's key now fails on the inference path.
+    let (status, _, _) = send(app.clone(), chat_request("test", Some(&viewer_token))).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "revoked key rejected");
+
+    // The admin's own key still works.
+    let (status, _, _) = send(app.clone(), chat_request("test", Some(&admin_token))).await;
+    assert_eq!(status, StatusCode::OK, "admin key still valid");
+
+    // Unknown id → 404.
+    let (status, _, _) = send(
+        app.clone(),
+        delete_with_cookie("/dashboard/api/admin/keys/nope-only", &admin_cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn admin_routes_reject_viewer_and_anonymous() {
+    let tmp = TempDir::new("admin-gates");
+    let addr = spawn(ollama_mock()).await;
+    let app = build_router(Arc::new(
+        AppState::new(test_config(addr, tmp.users_file(), tmp.keys_file(), Some(master_key())))
+            .unwrap(),
+    ));
+    let admin_cookie = make_admin(app.clone()).await;
+
+    // Create viewer user + cookie.
+    let (status, _, _) = send(
+        app.clone(),
+        post_with_cookie(
+            "/dashboard/api/users",
+            &admin_cookie,
+            "{\"id\":\"viewer\",\"password\":\"viewer-password-123456\",\"role\":\"viewer\"}",
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (_, headers, _) = send(
+        app.clone(),
+        post_form("/dashboard/login", "username=viewer&password=viewer-password-123456"),
+    )
+    .await;
+    let viewer_cookie = set_cookie(&headers, "paddock_oidc_session").expect("viewer cookie");
+
+    // Viewer: 403 on the admin list.
+    let (status, _, _) = send(
+        app.clone(),
+        get_with_cookie("/dashboard/api/admin/keys", &viewer_cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "viewer blocked from admin list");
+
+    // Viewer: 403 on the admin revoke.
+    let (status, _, _) = send(
+        app.clone(),
+        delete_with_cookie("/dashboard/api/admin/keys/whatever", &viewer_cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "viewer blocked from admin revoke");
+
+    // Anonymous: 401.
+    let (status, _, _) = send(
+        app.clone(),
+        get("/dashboard/api/admin/keys"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "anonymous blocked from admin list");
+}

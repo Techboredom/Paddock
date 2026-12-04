@@ -1,6 +1,6 @@
 # Phase 3 — deferred items (consolidated)
 
-Status: **proposed (not implemented)**. Companion design notes and the four
+Status: **3.1 shipped (2026-12-04)** — admin global view + admin revoke. Companion design notes and the four
 phase-1/2 plans (`per-user-tracking-plan`, `api-keys-plan`, `async-jobs-plan`,
 `user-model-plan`).
 
@@ -13,21 +13,23 @@ independently.
 
 ## Items
 
-### 3.1 API keys — admin global view + admin revoke
+### 3.1 API keys — admin global view + admin revoke — **shipped (2026-12-04)**
 
 **Why deferred:** the phase-2 owner-only scope was kept tight on purpose
 (`docs/plans/api-keys-plan.md` §5.6, §9).
-**What it would do:**
+**What shipped:**
 
-- `GET /dashboard/api/admin/keys` (admin-only, separate namespace so the
-  owner-only `/dashboard/api/keys*` contract is untouched): all keys across
-  all users — `{id, subject, email, role, created_at, last_used_at}`, never
-  secrets.
-- `DELETE /dashboard/api/admin/keys/{kid}` (admin-only): revoke any user's
-  key; audit log `key_revoked` with `admin=<admin subject> target=<owner>`.
-- Dashboard: an admin-only section (alongside the owner-only own-keys card)
-  listing every user's keys with revoke buttons, mirroring the users-card
-  pattern.
+- `GET /dashboard/api/admin/keys` (admin-only; middleware gate + in-handler
+  `require_admin`): `{"keys": [{id, subject, email, role, created_at,
+  created_by, last_used_at}], "in_memory": bool}` — never secrets.
+- `DELETE /dashboard/api/admin/keys/{kid}` (admin-only): revokes any key;
+  `200` with `{"deleted": true, "id": kid}`, `404` for unknown ids; audit
+  log `key_revoked` with the admin actor and the target subject.
+- Dashboard: "Admin — all API keys" section (hidden for non-admins) listing
+  every key with revoke buttons, mirroring the own-keys card.
+- The RBAC table gates `/dashboard/api/admin/*` as Admin (explicit rule
+  alongside the default-deny fallback).
+
 **Size:** small (routes + one dashboard section + tests). **Risk:** low —
 the admin gate pattern is proven by the users/usage routes; the key store
 already exposes `admin_all()`.
@@ -138,9 +140,7 @@ and add a dashboard hint when a bucket was evicted.
 
 ## Suggested order
 
-1. **3.1 API keys — admin global view + admin revoke** — the only numbered
-   phase 3 in the plans; small; unblocks admin visibility over the keys
-   feature.
+1. ~~3.1 API keys — admin global view + admin revoke~~ ✅ shipped 2026-12-04
 2. **3.8 Master key rotation automation/runbook** — same feature area,
    small adjacent work; documentation-first if desired.
 3. **3.5 Async jobs cheap polling** — small API addition, no contract

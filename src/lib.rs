@@ -130,6 +130,14 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             delete(dashboard::keys_revoke),
         )
         .route(
+            "/dashboard/api/admin/keys",
+            get(dashboard::admin_keys_list),
+        )
+        .route(
+            "/dashboard/api/admin/keys/{id}",
+            delete(dashboard::admin_keys_revoke),
+        )
+        .route(
             "/dashboard/setup",
             get(auth::setup_page).post(auth::setup_submit),
         );

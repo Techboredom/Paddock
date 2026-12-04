@@ -1,6 +1,6 @@
 # Per-user API keys — detailed implementation plan
 
-Status: **implemented** (2026-12-04). UI card (mint/list/revoke + show-once secret) included; admin global view + admin revoke remain phase 3. Companion design notes:
+Status: **implemented** (2026-12-04; phase 3 — admin global view + admin revoke — shipped the same day, see `docs/plans/phase-3-plan.md` §3.1). Companion design notes:
 `docs/api-keys-plan.md`. This is the focused version of the user-model plan's
 Phase 3 for the current OIDC-session world.
 
@@ -189,8 +189,9 @@ DELETE /dashboard/api/keys/{kid}         → owner revoke (own key only in phase
   users (browser and inference path) may mint keys just like OIDC users.
 - GET lists own `KeyRecord`s (never secrets); "own" means the key's subject
   matches the caller's resolved subject.
-- DELETE: owner-only in phase 2. Admin revoke is phase 3
-  (`DELETE /dashboard/api/admin/keys/{kid}`) — explicitly deferred.
+- DELETE: owner-only in phase 2; admin revoke shipped in phase 3
+  (`DELETE /dashboard/api/admin/keys/{kid}`, see
+  `docs/plans/phase-3-plan.md` §3.1).
 - HTML: small "API keys" card on the dashboard (create form + table of
   own keys + revoke buttons), gated by role — visible to any authenticated
   user; admin gets the admin list in a phase-3 follow-up.
@@ -256,6 +257,7 @@ Integration (`tests/api_keys.rs`):
 - **`last_used_at` best-effort**: only written on mint/revoke/startup;
   per-request touch is in-memory only (no synchronous disk write) — the
   trade-off is documented, not hidden.
-- **Admin revoke route** deferred to phase 3; keep phase 2 tight.
+- **Admin revoke route** — shipped in phase 3 (see
+  `docs/plans/phase-3-plan.md` §3.1).
 - **Timing oracle**: unknown-id path intentionally runs the same hash
   work; don't add early-exit — it would re-open the id-existence oracle.
