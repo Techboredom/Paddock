@@ -82,6 +82,15 @@ pub(crate) enum SessionVia {
     LocalPassword,
 }
 
+impl SessionVia {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SessionVia::Oidc => "oidc",
+            SessionVia::LocalPassword => "local_password",
+        }
+    }
+}
+
 /// A single in-memory session (browser cookie).
 #[derive(Clone, Debug)]
 pub(crate) struct Session {
@@ -495,6 +504,7 @@ pub(crate) async fn oidc_callback(
         role = %role,
         "OIDC login succeeded"
     );
+    state.audit("oidc_login", &[("subject", &subject), ("role", &role)]);
 
     let secure = should_use_secure_cookie(&state, &headers);
     Response::builder()

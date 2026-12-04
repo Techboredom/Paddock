@@ -855,6 +855,12 @@ pub async fn cancel_job(
                 actor = ?actor_subject(&state, &headers),
                 "job cancelled by administrator"
             );
+            state.audit("job_cancelled", &[
+                ("id", &id.to_string()),
+                ("backend", &pending.backend),
+                ("model", &pending.model),
+                ("actor", actor_subject(&state, &headers).as_deref().unwrap_or("unknown")),
+            ]);
             // Attribute the cancellation to the acting admin (break-glass
             // token → sentinel, not a named user).
             if let Some(actor) = actor_subject(&state, &headers) {
@@ -1013,6 +1019,7 @@ pub async fn admin_keys_rotate(
     match state.api_keys.rotate_file_key(new_key) {
         Ok(count) => {
             tracing::info!(records = count, "API keys file rotated");
+            state.audit("keys_file_rotated", &[("records", &count.to_string())]);
             Json(json!({ "rotated": true, "records": count })).into_response()
         }
         Err(e @ crate::api_keys::RotateFileKeyError::InMemoryMode)
@@ -1050,6 +1057,12 @@ pub async fn admin_keys_revoke(
                     target = %record.subject,
                     "api key revoked by admin"
                 );
+                state.audit("api_key_revoked", &[
+                    ("actor", actor_subject(&state, &headers).as_deref().unwrap_or("unknown")),
+                    ("target", &record.subject),
+                    ("key_id", &record.id),
+                    ("by", "admin"),
+                ]);
                 Json(json!({ "deleted": true, "id": record.id })).into_response()
             }
             Ok(false) => (
@@ -1220,6 +1233,12 @@ pub async fn users_update(
     match users.update_role(&id, role) {
         Ok(record) => {
             tracing::info!(actor = ?actor_subject(&state, &headers), via = ?actor_via(&state, &headers), target = %record.id, role = %record.role, "user role updated");
+            state.audit("user_role_updated", &[
+                ("actor", actor_subject(&state, &headers).as_deref().unwrap_or("unknown")),
+                ("via", actor_via(&state, &headers).map(|v| v.as_str()).unwrap_or("")),
+                ("target", &record.id),
+                ("role", &record.role),
+            ]);
             Json(json!({ "user": record.public() })).into_response()
         }
         Err(err) => (
@@ -1256,6 +1275,12 @@ pub async fn users_create(
     match users.create(id, role, password, &actor) {
         Ok(record) => {
             tracing::info!(actor = %actor, via = ?actor_via(&state, &headers), target = %record.id, role = %record.role, "user created");
+            state.audit("user_created", &[
+                ("actor", &actor),
+                ("via", actor_via(&state, &headers).map(|v| v.as_str()).unwrap_or("")),
+                ("target", &record.id),
+                ("role", &record.role),
+            ]);
             (
                 StatusCode::CREATED,
                 Json(json!({ "user": record.public() })),
@@ -1310,6 +1335,12 @@ pub async fn users_remove(
         Ok(record) => {
             let removed = state.sessions.delete_by_subject(&id);
             tracing::info!(actor = ?actor_subject(&state, &headers), via = ?actor_via(&state, &headers), target = %record.id, sessions_removed = removed, "user deleted");
+            state.audit("user_deleted", &[
+                ("actor", actor_subject(&state, &headers).as_deref().unwrap_or("unknown")),
+                ("via", actor_via(&state, &headers).map(|v| v.as_str()).unwrap_or("")),
+                ("target", &record.id),
+                ("sessions_removed", &removed.to_string()),
+            ]);
             StatusCode::NO_CONTENT.into_response()
         }
         Err(err) => (
@@ -1421,6 +1452,7 @@ pub async fn keys_create(
                 key_id = %minted.id,
                 "api key minted"
             );
+            state.audit("api_key_minted", &[("actor", &caller.subject), ("key_id", &minted.id)]);
             (
                 StatusCode::CREATED,
                 Json(json!({
@@ -1459,6 +1491,7 @@ pub async fn keys_revoke(
                     key_id = %record.id,
                     "api key revoked"
                 );
+                state.audit("api_key_revoked", &[("actor", &caller.subject), ("key_id", &record.id)]);
                 Json(json!({ "deleted": true, "id": record.id })).into_response()
             }
             Err(err) => (

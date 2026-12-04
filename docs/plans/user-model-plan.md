@@ -189,14 +189,17 @@ The detailed sketch below is the original design:
 no CLI. The dashboard's user-management UI (per-user card + admin table
 with create/edit/delete) drives these routes; there is no admin CLI.
 
-### 6.4 Audit log
+### 6.4 Audit log — **shipped 2026-12-04** (file sink)
 
 - Structured logs (`tracing`) on every mutating dashboard action:
-  cancel (existing handler), login success/failure?, (defer login audit
-  to phase 2 — it's the OIDC provider's job).
-- Mutations in this plan: `DELETE /dashboard/api/jobs/{id}` (existing
-  handler) — add subject/via/outcome to the log line.
-- Audit log destination: stdout (structured). A dedicated file is deferred.
+  cancel (existing handler), user create/role/delete, key mint/revoke,
+  setup, login success/failure.
+- Dedicated file sink, opt-in: `PADDOCK_AUDIT_FILE` (JSON lines, mode 0600,
+  rotated to `<file>.1` at `PADDOCK_AUDIT_MAX_BYTES`, default 5 MiB).
+  Stdout stays the default; the file is an additional opt-in, not a
+  replacement. See `docs/plans/phase-3-plan.md` §3.3.
+- Mutations in this plan: `DELETE /dashboard/api/jobs/{id}` — actor/via/
+  target included in both stdout and the audit file.
 
 ### 6.5 Setup page / bootstrap
 

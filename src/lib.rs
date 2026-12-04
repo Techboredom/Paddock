@@ -40,6 +40,7 @@
 //! the shared token remains as a break-glass admin fallback that always works.
 
 pub mod api_keys;
+pub mod audit;
 pub mod async_jobs;
 pub mod auth;
 pub mod users;

@@ -110,6 +110,8 @@ fn test_config(ollama_addr: SocketAddr) -> Config {
         async_jobs_max: 512,
         async_jobs_max_body_bytes: 16 * 1024 * 1024,
         local_session_ttl_secs: 8 * 60 * 60,
+        audit_file: None,
+        audit_file_max_bytes: 5 * 1024 * 1024,
     }
 }
 

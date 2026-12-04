@@ -58,6 +58,13 @@ pub struct Config {
     /// Local-mode session lifetime in seconds (`PADDOCK_LOCAL_SESSION_TTL_SECS`,
     /// default 8 hours). Only used in local mode.
     pub local_session_ttl_secs: u64,
+    /// Opt-in audit log file (`PADDOCK_AUDIT_FILE`). `None` → no file sink
+    /// (stdout only, unchanged behavior).
+    pub audit_file: Option<PathBuf>,
+    /// Per-file byte cap before rotation (`PADDOCK_AUDIT_MAX_BYTES`,
+    /// default 5 MiB). At the cap the file is rotated to `<file>.1` (one
+    /// backup) and starts fresh.
+    pub audit_file_max_bytes: u64,
 }
 
 // Recommended path for production local mode: /var/lib/paddock/users.json
@@ -183,6 +190,8 @@ impl Config {
             async_jobs_max: env_usize("PADDOCK_ASYNC_JOBS_MAX", Some("PADDOK_ASYNC_JOBS_MAX"), 512),
             async_jobs_max_body_bytes: env_usize("PADDOCK_ASYNC_JOBS_MAX_BODY_BYTES", Some("PADDOK_ASYNC_JOBS_MAX_BODY_BYTES"), 16 * 1024 * 1024),
             local_session_ttl_secs: env_usize("PADDOCK_LOCAL_SESSION_TTL_SECS", None, 8 * 60 * 60) as u64,
+            audit_file: env_opt_str("PADDOCK_AUDIT_FILE", None).map(PathBuf::from),
+            audit_file_max_bytes: env_usize("PADDOCK_AUDIT_MAX_BYTES", None, 5 * 1024 * 1024) as u64,
         };
         validate_backend_config(&cfg)?;
         validate_dashboard_token(&cfg)?;
@@ -462,6 +471,8 @@ mod tests {
     fn base_config() -> Config {
         Config {
             users_file: None,
+            audit_file: None,
+            audit_file_max_bytes: 5 * 1024 * 1024,
             listen: "127.0.0.1:0".into(),
             upstream_url: Some("http://127.0.0.1:11434".into()),
             vllm_url: None,

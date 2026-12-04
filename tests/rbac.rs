@@ -39,6 +39,8 @@ fn local_config(addr: SocketAddr, users_file: PathBuf) -> Config {
         async_jobs_max: 512,
         async_jobs_max_body_bytes: 16 * 1024 * 1024,
         local_session_ttl_secs: 8 * 60 * 60,
+        audit_file: None,
+        audit_file_max_bytes: 5 * 1024 * 1024,
         listen: "127.0.0.1:0".into(),
         upstream_url: Some(format!("http://{addr}")),
         vllm_url: None,

@@ -418,6 +418,7 @@ pub async fn setup_submit(
     match result {
         Ok(record) => {
             tracing::info!(user_id = %record.id, role = %record.role, "first admin created via setup page");
+            state.audit("setup_admin_created", &[("user_id", &record.id), ("role", &record.role)]);
             let secure_attr = if should_use_secure_cookie(&state, &headers) {
                 "; Secure"
             } else {
@@ -463,6 +464,7 @@ pub async fn login_submit(
         if !username.trim().is_empty() && !password.is_empty() {
             if let Some(record) = users.verify_and_get(&username, &password) {
                 tracing::info!(user_id = %record.id, role = %record.role, "local login");
+                state.audit("local_login", &[("user_id", &record.id), ("role", &record.role)]);
                 let secure_attr = if should_use_secure_cookie(&state, &headers) {
                     "; Secure"
                 } else {
@@ -481,6 +483,7 @@ pub async fn login_submit(
                     .expect("login success response");
             }
         }
+        state.audit("local_login_failed", &[("username", &username)]);
         return Response::builder()
             .status(StatusCode::UNAUTHORIZED)
             .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
@@ -501,6 +504,9 @@ pub async fn login_submit(
             ))))
             .expect("login failure response");
     };
+    if !constant_time_eq(&token, expected) {
+        state.audit("token_login_failed", &[]);
+    }
     if constant_time_eq(&token, expected) {
         let secure_attr = if should_use_secure_cookie(&state, &headers) {
             "; Secure"

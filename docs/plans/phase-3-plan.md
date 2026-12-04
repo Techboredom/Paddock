@@ -53,19 +53,21 @@ documents that the async endpoints have no rate limit (retry storms).
 whole dashboard; test the failure-to-blocked transition and the dashboard
 recovery path.
 
-### 3.3 Audit log file destination
+### 3.3 Audit log file destination — **shipped (2026-12-04)**
 
 **Why deferred:** user-model plan §6.4 ships structured stdout logs only
 (`tracing`); a dedicated file is explicitly deferred.
-**What it would do:**
+**What shipped:**
 
-- A file sink (e.g. `PADDOCK_AUDIT_FILE`, rolling, mode `0600`) for
-  structured audit events (auth, user mutations, key mint/revoke, job
-  cancellation, login failures).
-- Keep stdout as the default; the file is an opt-in addition, not a
-  replacement.
-**Size:** medium. **Risk:** low — serializable events already exist;
-persistence must be bounded/rotated or it grows forever.
+- Opt-in file sink: `PADDOCK_AUDIT_FILE` (unset → stdout only). JSON lines,
+  one event per line: `{"ts", "kind", "fields": {k, v}}`.
+- Bounded/rotated: `PADDOCK_AUDIT_MAX_BYTES` (default 5 MiB); at the cap the
+  file rotates to `<file>.1` (one backup) and starts fresh. Mode 0600.
+- Events: setup/first admin, local login success/failure, break-glass token
+  failure, OIDC callback success, user created / role updated / deleted,
+  API key minted / revoked (owner + admin), keys-file rotation, job cancelled.
+- Audit writes never panic; failures fall back to a stdout warning.
+**Size:** medium. **Risk:** low — bounded, opt-in, and unprivileged.
 
 ### 3.4 Persistent async job storage
 
@@ -167,8 +169,7 @@ heuristic was acceptable for phase 1 but was a heuristic.
 3. ~~3.8 Master key rotation automation/runbook~~ ✅ shipped 2026-12-04
 4. ~~3.7 Per-user counters + decay~~ ✅ shipped 2026-12-04
 5. ~~3.9 Per-user eviction policy~~ ✅ shipped 2026-12-04
-6. **3.3 Audit log file destination** — ops feature; needs a decision on
-   bounded/rotated storage.
+6. ~~3.3 Audit log file destination~~ ✅ shipped 2026-12-04
 7. **3.2 Rate limiting / lockout** — the largest near-term security item;
    real design pass (thresholds, per-IP behavior, dashboard visibility).
 8. **3.4 Persistent async job storage** — architectural; needs its own plan.
