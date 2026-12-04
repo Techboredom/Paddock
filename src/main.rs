@@ -40,7 +40,9 @@ async fn main() -> Result<()> {
         .context("listener has no local address")?;
     tracing::info!(%addr, "listening");
 
-    axum::serve(listener, app)
+    // Connection info is plumbed for the rate limiter (per-client-IP keys).
+    let listener_with_info = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
+    axum::serve(listener, listener_with_info)
         .with_graceful_shutdown(shutdown_signal())
         .await
         .context("server failed")?;

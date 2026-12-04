@@ -369,6 +369,8 @@ pub struct AppState {
     pub(crate) async_max_body_bytes: usize,
     /// Local-mode session lifetime in seconds.
     pub local_session_ttl_secs: u64,
+    /// In-process rate limiter (login/setup failure lockout + async-job request cap).
+    pub ratelimit: Arc<crate::ratelimit::RateLimiter>,
     /// Opt-in audit log sink (append-only JSON lines, rotated at the cap).
     /// `None` when `PADDOCK_AUDIT_FILE` is unset — stdout only.
     pub audit: Option<Arc<crate::audit::Audit>>,
@@ -435,6 +437,7 @@ impl AppState {
             async_jobs: Arc::new(CompletedJobs::new(cfg.async_jobs_max, cfg.async_jobs_ttl)),
             async_max_body_bytes: cfg.async_jobs_max_body_bytes,
             local_session_ttl_secs: cfg.local_session_ttl_secs,
+            ratelimit: Arc::new(crate::ratelimit::RateLimiter::new()),
             audit: cfg.audit_file.as_ref().map(|path| {
                 Arc::new(crate::audit::Audit::new(path.clone(), cfg.audit_file_max_bytes))
             }),

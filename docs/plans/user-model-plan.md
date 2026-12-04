@@ -247,11 +247,13 @@ with create/edit/delete) drives these routes; there is no admin CLI.
 - **Corrupt file** (in local mode): fail fast at startup with a clear
   error — never silently drop users.
 
-### 6.6 Login rate limiting / lockout
+### 6.6 Login rate limiting / lockout — **shipped 2026-12-04**
 
-- **Phase 2** (deferred): login rate limiting on the OIDC login endpoint
-  (per IP, backoff after failures). Documented as a follow-up; the login
-  flow is OIDC-external so most brute force lands on the provider anyway.
+- In-process per-client-IP limiter: 5 failed logins in 60s → 60s lockout on
+  `/dashboard/login` and `/dashboard/setup` (429 + Retry-After; HTML message
+  in the page); 30 requests/min cap on `POST /v1/jobs` and
+  `/dashboard/auth/login`. Success resets the failure counter.
+  See `docs/plans/phase-3-plan.md` §3.2.
 
 ## 7. Files to touch (summary)
 

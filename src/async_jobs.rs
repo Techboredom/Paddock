@@ -284,8 +284,21 @@ pub async fn submit_job(
     method: Method,
     _uri: Uri,
     headers: HeaderMap,
+    client: crate::ratelimit::ClientAddr,
     body: Bytes,
 ) -> Response {
+    // Request cap per IP (retry-storm protection).
+    let key = crate::ratelimit::jobs_key(client.0);
+    if let Some(retry_after) = state.ratelimit.acquire_request(&key, std::time::Instant::now()) {
+        return (
+            axum::http::StatusCode::TOO_MANY_REQUESTS,
+            [
+                (axum::http::header::RETRY_AFTER, retry_after.to_string()),
+            ],
+            axum::Json(serde_json::json!({ "error": "rate limited; retry later" })),
+        )
+            .into_response();
+    }
     let path = UPSTREAM_PATH.to_string();
     let model = extract_model(&body);
     if model.trim().is_empty() || model.len() > MAX_MODEL_NAME_LEN {

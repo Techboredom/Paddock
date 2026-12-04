@@ -34,24 +34,28 @@ independently.
 the admin gate pattern is proven by the users/usage routes; the key store
 already exposes `admin_all()`.
 
-### 3.2 Rate limiting / lockout (login + async endpoints)
+### 3.2 Rate limiting / lockout (login + async endpoints) — **shipped (2026-12-04)**
 
 **Why deferred:** user-model plan §6.6 defers login rate limiting (per-IP
 backoff after failures on the OIDC login endpoint); async-jobs plan §9
 documents that the async endpoints have no rate limit (retry storms).
-**What it would do:**
+**What shipped:**
 
-- A small in-process limiter (per IP, token-bucket or failure-count
-  threshold) on the login/setup endpoints (`/dashboard/login`,
-  `/dashboard/setup`, `/dashboard/auth/login`) and on the async endpoints
-  (`POST /v1/jobs`).
-- 429 responses with a `Retry-After` header; the dashboard surfaces the
-  state instead of silently failing.
-- Document the trust boundary: this is not a WAF — it slows brute force,
-  it does not replace provider-side limits.
-**Size:** medium. **Risk:** medium — a shared limiter must not lock out the
-whole dashboard; test the failure-to-blocked transition and the dashboard
-recovery path.
+- In-process per-client-IP limiter (`src/ratelimit.rs`), keyed by connection
+  address (`ConnectInfo` — injected by main.rs, `"unknown"` in tests).
+- Failure lockout on `/dashboard/login` + `/dashboard/setup`: 5 failures in
+  60s → locked for 60s (429 + `Retry-After`; HTML page carries the message).
+  Success resets the counter. Per-IP; a locked bucket never affects other IPs.
+- Request cap on `POST /v1/jobs` and `/dashboard/auth/login`: 30 requests per
+  60s per IP → 429 + `Retry-After` (JSON body for jobs; plain text for OIDC).
+- Documented trust boundary: this is a speed bump, not a WAF — it slows brute
+  force and retry storms; it does not replace provider-side limits or network
+  controls. In-process and best-effort (bounded map, fail-open when flooded).
+- Deliberately NOT limited: the break-glass token path (shared credential
+  admin escape hatch — per-IP throttling on it is an availability DoS, not a
+  security win).
+**Size:** medium. **Risk:** low-medium — verified per-IP isolation, reset
+semantics, and lockout transitions in `tests/ratelimit.rs`.
 
 ### 3.3 Audit log file destination — **shipped (2026-12-04)**
 
@@ -170,8 +174,7 @@ heuristic was acceptable for phase 1 but was a heuristic.
 4. ~~3.7 Per-user counters + decay~~ ✅ shipped 2026-12-04
 5. ~~3.9 Per-user eviction policy~~ ✅ shipped 2026-12-04
 6. ~~3.3 Audit log file destination~~ ✅ shipped 2026-12-04
-7. **3.2 Rate limiting / lockout** — the largest near-term security item;
-   real design pass (thresholds, per-IP behavior, dashboard visibility).
+7. ~~3.2 Rate limiting / lockout~~ ✅ shipped 2026-12-04
 8. **3.4 Persistent async job storage** — architectural; needs its own plan.
 9. **3.6 Async streaming** — contract change; needs its own plan.
 

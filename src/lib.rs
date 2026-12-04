@@ -48,6 +48,7 @@ pub mod config;
 pub mod dashboard;
 pub mod oidc;
 pub mod proxy;
+pub mod ratelimit;
 pub mod queue;
 pub mod state;
 

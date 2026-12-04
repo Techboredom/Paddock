@@ -229,6 +229,8 @@ Everything is configured via environment variables:
 | `PADDOCK_OIDC_OPERATOR_GROUP` | `paddock-operator` | Keycloak group mapped to the `operator` role. |
 | `PADDOCK_OIDC_SESSION_TTL_SECS` | `28800` (8h) | OIDC session lifetime in seconds. |
 | `PADDOCK_LOCAL_SESSION_TTL_SECS` | `28800` (8h) | Local-mode session lifetime in seconds (local mode only). |
+| `PADDOCK_AUDIT_FILE` | unset | Optional audit log file path (JSON lines, mode 0600). Unset → no file sink (stdout only). |
+| `PADDOCK_AUDIT_MAX_BYTES` | `5242880` (5 MiB) | Audit file rotation cap; at the cap the file rotates to `<file>.1` (one backup) and starts fresh. |
 | `PADDOCK_USERS_FILE` | unset | Path to the local-mode users file (e.g. `/var/lib/paddock/users.json`). **Opt-in**: unset = local mode disabled. When set, local mode is active **only if OIDC is not configured** — set alongside OIDC the file is ignored (loudly) and users are managed in the provider. |
 | `PADDOCK_KEYS_FILE` | `/var/lib/paddock/api_keys.json` | Path of the encrypted API keys file. Unused in in-memory mode. |
 | `PADDOCK_KEYS_FILE_KEY` | unset | Optional 32-byte AES file-encryption key (hex or base64). Defaults to `PADDOCK_KEYS_MASTER_KEY`. Set this to rotate the file encryption key without invalidating tokens (the HMAC verifier key is unchanged). |
@@ -342,6 +344,23 @@ mints or owns keys.
 2. Set `PADDOCK_KEYS_FILE_KEY` to the new key (or update `PADDOCK_KEYS_MASTER_KEY` for the next boot) and restart Paddock.
 3. The rotation is audited in the logs (records count, no key material). Rotating in-memory mode or to the current key is rejected with 400.
 
+**Rate limiting**: an in-process per-client-IP limiter (`src/ratelimit.rs`)
+slows brute force and retry storms. `/dashboard/login` + `/dashboard/setup`
+lock out after 5 failed attempts in 60s (60s lockout — 429 + `Retry-After`;
+the HTML page renders the message; success resets the counter). `POST
+/v1/jobs` and `/dashboard/auth/login` are capped at 30 requests/min per IP
+(429 + `Retry-After`; JSON body for jobs). A locked bucket never affects
+other IPs. This is a speed bump, not a WAF — provider-side and network
+limits still apply. Deliberately not limited: the break-glass token path.
+
+**Audit log**: opt-in structured audit trail at `PADDOCK_AUDIT_FILE`
+(JSON lines, mode 0600, rotated to `<file>.1` at the cap). Events:
+setup/first admin, local login success/failure, break-glass token failure,
+OIDC callback success, user created / role updated / deleted, API key
+minted / revoked (owner + admin), keys-file rotation, job cancellation.
+Stdout (`tracing`) stays primary and unchanged; the file is an additional
+opt-in sink. Write failures fall back to a stdout warning — never panic.
+
 **Local mode** (`PADDOCK_USERS_FILE` set, OIDC not configured): a file of
 argon2id-hashed users is the identity source. The dashboard is seeded by a
 one-time setup page (`/dashboard/setup` — creates the first admin, then
@@ -408,6 +427,16 @@ Verified roles are logged on successful login (`subject`, `email`, `role`).
   | `GET /dashboard/api/jobs` | The currently waiting jobs (id, backend, model, age, deadline remaining). |
   | `DELETE /dashboard/api/jobs/{id}` | Cancels a waiting job. The waiting client sees `410` and the queue records the cancellation. Jobs already in flight cannot be cancelled (`404`). |
   | `GET /dashboard/api/usage` | Token counts from queued responses: totals and per-(backend, model) prompt/completion/total tokens. |
+  | `GET /dashboard/api/usage/users` | Per-user attribution (admin-only): requests/queued/rejected/timeouts/errors/cancellations, `owner_cancellations`, `last_active_at`, prompt/completion tokens, live `waiting_jobs`, plus a top-level `evicted_buckets` counter. |
+
+  Per-user totals are bounded (256 buckets); at the cap the stalest bucket
+  (oldest `last_active_at`) is evicted — the dashboard table shows the most
+  recent activity and displays a hint pill when evictions have happened.
+  The `last seen` pill per row is `last_active_at` (full ISO in the tooltip);
+  no buckets are dropped for decay — staleness is labelled, not deleted.
+  Cancellation attribution: the acting admin's `cancellations` (operator-side)
+  and the job owner's `owner_cancellations` (owner-side, API-visible); the
+  caller-side async cancel attributes both to the owner.
 
   Token usage is decoded from the response bodies — Ollama's `eval_count` /
   `prompt_eval_count` (native) and OpenAI's `usage.prompt_tokens` /

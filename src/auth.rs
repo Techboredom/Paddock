@@ -27,6 +27,9 @@ use axum::Json;
 use serde::Deserialize;
 use serde_json::json;
 
+use std::time::Instant;
+
+use crate::ratelimit::{self, ClientAddr};
 use crate::state::AppState;
 
 /// Name of the cookie that carries the dashboard token for browsers.
@@ -266,6 +269,18 @@ pub(crate) fn local_mode(state: &AppState) -> bool {
     state.users.is_some() && !oidc_mode(state)
 }
 
+/// A 429 response for rate-limited form posts (login/setup): the HTML page
+/// carries the message so the dashboard surfaces the lockout, and the
+/// Retry-After header tells clients how long to wait.
+fn rate_limited_html(retry_after: u64) -> Response {
+    Response::builder()
+        .status(StatusCode::TOO_MANY_REQUESTS)
+        .header(header::RETRY_AFTER, retry_after.to_string())
+        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .body(Body::from(login_html(Some("Too many attempts. Please wait before trying again."))))
+        .expect("rate-limited response")
+}
+
 /// Middleware guarding `/dashboard/*` (except the public login/auth paths).
 pub async fn require_dashboard_auth(
     State(state): State<Arc<AppState>>,
@@ -401,6 +416,7 @@ pub async fn setup_page(State(state): State<Arc<AppState>>) -> Response {
 pub async fn setup_submit(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    client: ClientAddr,
     axum::Form(form): axum::Form<LoginForm>,
 ) -> Response {
     if !local_mode(&state) {
@@ -412,11 +428,17 @@ pub async fn setup_submit(
     if !users.is_empty() {
         return not_found();
     }
+    // Failure lockout (local mode): repeated failed setup attempts get a 429.
+    let key = ratelimit::setup_key(client.0);
+    if let Some(retry_after) = state.ratelimit.check_lockout(&key, Instant::now()) {
+        return rate_limited_html(retry_after);
+    }
     let id = form.username.unwrap_or_default().trim().to_string();
     let password = form.password.unwrap_or_default();
     let result = users.create(&id, "admin", &password, &id);
     match result {
         Ok(record) => {
+            state.ratelimit.reset(&key);
             tracing::info!(user_id = %record.id, role = %record.role, "first admin created via setup page");
             state.audit("setup_admin_created", &[("user_id", &record.id), ("role", &record.role)]);
             let secure_attr = if should_use_secure_cookie(&state, &headers) {
@@ -439,6 +461,9 @@ pub async fn setup_submit(
         Err(err) => {
             let msg = err.to_string();
             tracing::warn!(error = %msg, "setup page failed");
+            if let Some(retry_after) = state.ratelimit.record_failure(&key, Instant::now()) {
+                return rate_limited_html(retry_after);
+            }
             Response::builder()
                 .status(StatusCode::BAD_REQUEST)
                 .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
@@ -452,6 +477,7 @@ pub async fn setup_submit(
 pub async fn login_submit(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    client: ClientAddr,
     axum::Form(form): axum::Form<LoginForm>,
 ) -> Response {
     // Local-password login (local mode).
@@ -459,10 +485,15 @@ pub async fn login_submit(
         let Some(users) = state.users.as_ref() else {
             return redirect("/dashboard");
         };
+        let key = ratelimit::login_key(client.0);
+        if let Some(retry_after) = state.ratelimit.check_lockout(&key, Instant::now()) {
+            return rate_limited_html(retry_after);
+        }
         let username = form.username.unwrap_or_default();
         let password = form.password.unwrap_or_default();
         if !username.trim().is_empty() && !password.is_empty() {
             if let Some(record) = users.verify_and_get(&username, &password) {
+                state.ratelimit.reset(&key);
                 tracing::info!(user_id = %record.id, role = %record.role, "local login");
                 state.audit("local_login", &[("user_id", &record.id), ("role", &record.role)]);
                 let secure_attr = if should_use_secure_cookie(&state, &headers) {
@@ -484,6 +515,9 @@ pub async fn login_submit(
             }
         }
         state.audit("local_login_failed", &[("username", &username)]);
+        if let Some(retry_after) = state.ratelimit.record_failure(&key, Instant::now()) {
+            return rate_limited_html(retry_after);
+        }
         return Response::builder()
             .status(StatusCode::UNAUTHORIZED)
             .header(header::CONTENT_TYPE, "text/html; charset=utf-8")

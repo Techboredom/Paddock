@@ -324,10 +324,24 @@ fn parse_pending_cookie(value: &str) -> Option<(String, String, String)> {
 
 /// `GET /dashboard/auth/login` — redirects the browser to the provider's
 /// authorize endpoint.
-pub(crate) async fn oidc_login(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+pub(crate) async fn oidc_login(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    client: crate::ratelimit::ClientAddr,
+) -> Response {
     let Some(runtime) = &state.oidc_runtime else {
         return not_found();
     };
+    // Request cap (storm protection for the OIDC entry point).
+    let key = crate::ratelimit::oidc_key(client.0);
+    if let Some(retry_after) = state.ratelimit.acquire_request(&key, std::time::Instant::now()) {
+        return Response::builder()
+            .status(StatusCode::TOO_MANY_REQUESTS)
+            .header(header::RETRY_AFTER, retry_after.to_string())
+            .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+            .body(Body::from("Too many requests. Please retry later."))
+            .expect("rate-limited response");
+    }
     let client = match runtime.client().await {
         Ok(client) => client,
         Err(err) => {
