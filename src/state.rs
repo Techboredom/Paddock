@@ -140,8 +140,30 @@ pub struct Metrics {
     pub completion_tokens_total: AtomicU64,
     /// Per-(backend, model) token totals, used by the dashboard.
     per_model_tokens: Mutex<HashMap<(String, String), TokenTotals>>,
-    /// Per-user totals, bounded to MAX_MODEL_QUEUES (lowest-requests eviction).
+    /// Per-user totals, bounded to MAX_MODEL_QUEUES (oldest-last-activity eviction).
     per_user_tokens: Mutex<HashMap<String, UserTotals>>,
+    /// Number of per-user buckets evicted at the cap (stalest-first).
+    evicted_buckets: AtomicU64,
+}
+
+/// Evicts the stalest per-user bucket (oldest `last_active_at`, never-seen
+/// buckets count as stalest). Called when a new subject is about to create a
+/// bucket at the cap, and only ever removes buckets older than the new entry.
+/// Returns the evicted subject, if any.
+fn evict_stalest_bucket(per: &mut HashMap<String, UserTotals>) -> Option<String> {
+    if per.len() < MAX_MODEL_QUEUES {
+        return None;
+    }
+    // Strict ordering: None (never seen) counts as epoch 0.
+    let stalest = per
+        .iter()
+        .min_by(|(_, a), (_, b)| {
+            a.last_active_at.as_deref().unwrap_or("").cmp(b.last_active_at.as_deref().unwrap_or(""))
+        })
+        .map(|(k, _)| k.clone());
+    let key = stalest?;
+    per.remove(&key);
+    Some(key)
 }
 
 /// Stamps the last-activity timestamp of a user bucket.
@@ -185,14 +207,10 @@ impl Metrics {
             .per_user_tokens
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !per_user.contains_key(&user.subject) && per_user.len() >= MAX_MODEL_QUEUES {
-            if let Some(evict_key) = per_user
-                .iter()
-                .min_by_key(|(_, totals)| totals.requests)
-                .map(|(k, _)| k.clone())
-            {
-                per_user.remove(&evict_key);
-            }
+        if !per_user.contains_key(&user.subject)
+            && evict_stalest_bucket(&mut per_user).is_some()
+        {
+            self.evicted_buckets.fetch_add(1, Ordering::SeqCst);
         }
         let user_entry = per_user.entry(user.subject.clone()).or_default();
         if user_entry.email.is_none() {
@@ -228,14 +246,10 @@ impl Metrics {
             .per_user_tokens
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !per.contains_key(&caller.subject) && per.len() >= MAX_MODEL_QUEUES {
-            if let Some(evict_key) = per
-                .iter()
-                .min_by_key(|(_, totals)| totals.requests)
-                .map(|(k, _)| k.clone())
-            {
-                per.remove(&evict_key);
-            }
+        if !per.contains_key(&caller.subject)
+            && evict_stalest_bucket(&mut per).is_some()
+        {
+            self.evicted_buckets.fetch_add(1, Ordering::SeqCst);
         }
         let entry = per.entry(caller.subject.clone()).or_default();
         if entry.email.is_none() {
@@ -261,14 +275,10 @@ impl Metrics {
             .per_user_tokens
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !per.contains_key(&owner.subject) && per.len() >= MAX_MODEL_QUEUES {
-            if let Some(evict_key) = per
-                .iter()
-                .min_by_key(|(_, totals)| totals.requests)
-                .map(|(k, _)| k.clone())
-            {
-                per.remove(&evict_key);
-            }
+        if !per.contains_key(&owner.subject)
+            && evict_stalest_bucket(&mut per).is_some()
+        {
+            self.evicted_buckets.fetch_add(1, Ordering::SeqCst);
         }
         let entry = per.entry(owner.subject.clone()).or_default();
         if entry.email.is_none() {
@@ -276,6 +286,11 @@ impl Metrics {
         }
         entry.owner_cancellations += 1;
         touch_last_active(entry);
+    }
+
+    /// Number of per-user buckets evicted at the cap (stalest-first).
+    pub fn evicted_buckets(&self) -> u64 {
+        self.evicted_buckets.load(Ordering::SeqCst)
     }
 
     /// Snapshot of per-user totals: specials (anonymous/break-glass) first,
@@ -311,6 +326,7 @@ impl Default for Metrics {
             completion_tokens_total: AtomicU64::new(0),
             per_model_tokens: Mutex::new(HashMap::new()),
             per_user_tokens: Mutex::new(HashMap::new()),
+            evicted_buckets: AtomicU64::new(0),
         }
     }
 }
@@ -657,4 +673,49 @@ fn load_users_store(cfg: &Config) -> Result<Option<Arc<UsersFile>>> {
         .with_context(|| format!("failed to load local users file {}", path.display()))?;
     tracing::info!(path = %path.display(), users = store.len(), "local users store loaded");
     Ok(Some(Arc::new(store)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eviction_at_cap_evicts_the_stalest_bucket_and_counts_it() {
+        let metrics = Metrics::default();
+        // Fill the cap with distinct subjects, stamped at staggered times.
+        for i in 0..MAX_MODEL_QUEUES {
+            let subject = format!("user-{i:04}");
+            let user = CallerIdentity::named(&subject, None);
+            metrics.record_tokens("ollama", "test", 1, 1, &user);
+            // Stagger staleness: newer users are more recent.
+            let mut per = metrics.per_user_tokens.lock().unwrap();
+            if let Some(entry) = per.get_mut(&subject) {
+                entry.last_active_at = Some(format!("2026-12-04T00:{i:02}:00Z"));
+            }
+        }
+        assert_eq!(metrics.evicted_buckets(), 0);
+
+        // A new subject arrives — the stalest bucket (user-0000) evicts.
+        let new_user = CallerIdentity::named("brand-new", None);
+        metrics.record_tokens("ollama", "test", 1, 1, &new_user);
+
+        let per = metrics.per_user_tokens.lock().unwrap();
+        assert_eq!(metrics.evicted_buckets(), 1);
+        assert!(!per.contains_key("user-0000"), "oldest bucket evicted; buckets={:?}", per.keys().collect::<Vec<_>>());
+        assert!(per.contains_key("brand-new"), "new bucket present");
+        assert_eq!(per.len(), MAX_MODEL_QUEUES, "cap respected");
+    }
+
+    #[test]
+    fn eviction_leaves_buckets_alone_when_same_subject_repeats() {
+        let metrics = Metrics::default();
+        let subject = "steady-user".to_string();
+        let user = CallerIdentity::named(&subject, None);
+        for _ in 0..MAX_MODEL_QUEUES + 10 {
+            metrics.record_tokens("ollama", "test", 1, 1, &user);
+        }
+        let per = metrics.per_user_tokens.lock().unwrap();
+        assert_eq!(per.len(), 1, "single bucket retained");
+        assert_eq!(metrics.evicted_buckets(), 0, "no eviction for same-subject repeat");
+    }
 }

@@ -422,3 +422,14 @@ async fn cancel_forwarded_job_returns_404() {
     let (_, _) = second.await.expect("second task joins");
     let (_, _) = first.await.expect("first task joins");
 }
+
+#[tokio::test]
+async fn per_user_section_carries_eviction_hint_element() {
+    let addr = spawn(ollama_mock()).await;
+    let app = build_router(Arc::new(AppState::new(test_config(addr)).unwrap()));
+
+    let (status, body) = send(app, get_request("/dashboard")).await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("id=\"per-user-hint\""), "eviction hint element present; body={body}");
+}

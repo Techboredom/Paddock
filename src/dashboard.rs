@@ -140,6 +140,7 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
 
   <section id="per-user-section" style="display:none">
     <h2>Per-user usage <span class="pill">admin</span></h2>
+    <div class="hint" id="per-user-hint" style="display:none"></div>
     <table>
       <thead><tr>
         <th>Subject</th>
@@ -341,6 +342,13 @@ async function refreshPerUser() {
     section.style.display = "block";
     const body = $("per-user-body");
     body.replaceChildren();
+    const hint = $("per-user-hint");
+    if (data.evicted_buckets > 0) {
+      hint.style.display = "block";
+      hint.textContent = "Hint: " + data.evicted_buckets + " stale bucket(s) evicted at the cap — latest activity is still shown, older buckets are gone.";
+    } else {
+      hint.style.display = "none";
+    }
     if (!data.users.length) {
       body.appendChild(emptyRow(6, "No requests attributed yet"));
       return;
@@ -906,7 +914,7 @@ pub async fn users_usage(
             "last_active_at": totals.last_active_at,
         }));
     }
-    Json(json!({ "users": rows })).into_response()
+    Json(json!({ "users": rows, "evicted_buckets": state.metrics.evicted_buckets() })).into_response()
 }
 
 /// Token usage recorded from queued responses.

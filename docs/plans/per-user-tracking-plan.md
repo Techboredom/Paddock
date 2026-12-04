@@ -259,7 +259,7 @@ per-user `waiting_jobs` column.
 Unit (`src/state.rs`, `src/queue.rs`):
 
 - `record_tokens` with two different callers accumulates two buckets;
-  eviction at the cap evicts the lowest-`requests` bucket.
+  eviction at the cap evicts the stalest bucket (oldest `last_active_at`).
 - `CallerIdentity::is_anonymous` true for `anonymous` and `break-glass`.
 - `users_snapshot` sorts by requests desc with anonymous pinned top.
 
@@ -291,6 +291,9 @@ Integration (`tests/per_user_tracking.rs`):
   changes where dashboard sessions resolve.
 - **In-memory lifetime**: per-user buckets accumulate after logout; label
   the table "as of latest activity" in the UI; defer decay.
-- **Eviction order**: `lowest requests` is a heuristic; a busy user at the
-  cap could be evicted by a new idle user. Acceptable for phase 1; item on
-  the follow-up list.
+- ~~**Eviction order**~~ ✅ shipped 2026-12-04 — per-user eviction now drops
+  the stalest bucket (oldest `last_active_at`); a busy user no longer evicts
+  just for being chatty. A monotonic `evicted_buckets` counter is exposed in
+  `GET /dashboard/api/usage/users` and the dashboard per-user section shows a
+  hint when evictions have happened. Per-model eviction is unchanged
+  (`lowest requests`).

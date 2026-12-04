@@ -143,14 +143,22 @@ owner-side counters are deferred; decay of stale buckets is deferred
 **Size:** small-medium. **Risk:** medium — the one irreversible data path;
 kept operator-driven (route + audit log) and loud.
 
-### 3.9 Per-user eviction policy
+### 3.9 Per-user eviction policy — **shipped (2026-12-04)**
 
 **Why deferred:** per-user-tracking plan §9 — the `lowest requests` eviction
-heuristic is acceptable for phase 1 but is a heuristic.
-**What it would do:** review the eviction policy — e.g. evict by
-last-activity or by (requests × recency) instead of pure request count —
-and add a dashboard hint when a bucket was evicted.
-**Size:** small. **Risk:** low — metrics-only change.
+heuristic was acceptable for phase 1 but was a heuristic.
+**What shipped:**
+
+- Per-user eviction now drops the **stalest** bucket (oldest
+  `last_active_at`, never-seen counts as stalest) instead of the
+  lowest-`requests` bucket — a busy user is no longer evictable just for being
+  chatty. Per-model eviction is intentionally unchanged.
+- A monotonic `evicted_buckets` counter is exposed at the top level of
+  `GET /dashboard/api/usage/users` (alongside `users`).
+- The dashboard per-user section shows a hint pill when evictions have
+  happened ("N stale bucket(s) evicted at the cap — latest activity is still
+  shown, older buckets are gone").
+**Size:** small. **Risk:** low — observability-only change.
 
 ## Suggested order
 
@@ -158,7 +166,7 @@ and add a dashboard hint when a bucket was evicted.
 2. ~~3.5 Async jobs cheap polling~~ ✅ shipped 2026-12-04
 3. ~~3.8 Master key rotation automation/runbook~~ ✅ shipped 2026-12-04
 4. ~~3.7 Per-user counters + decay~~ ✅ shipped 2026-12-04
-5. **3.9 Per-user eviction policy** — same feature, small.
+5. ~~3.9 Per-user eviction policy~~ ✅ shipped 2026-12-04
 6. **3.3 Audit log file destination** — ops feature; needs a decision on
    bounded/rotated storage.
 7. **3.2 Rate limiting / lockout** — the largest near-term security item;
