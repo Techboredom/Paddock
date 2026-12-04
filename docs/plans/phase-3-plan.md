@@ -1,6 +1,6 @@
 # Phase 3 — deferred items (consolidated)
 
-Status: **3.1, 3.5, 3.8 shipped (2026-12-04)** — admin global view + admin revoke; cheap polling; file key rotation. Companion design notes and the four
+Status: **3.1, 3.5, 3.7, 3.8 shipped (2026-12-04)** — admin global view + admin revoke; cheap polling; file key rotation; owner-side counters + last-activity labeling. Companion design notes and the four
 phase-1/2 plans (`per-user-tracking-plan`, `api-keys-plan`, `async-jobs-plan`,
 `user-model-plan`).
 
@@ -101,19 +101,28 @@ responses don't exhaust memory or the 16 MiB cap.
 cap semantics). **Risk:** medium — changes the client contract; keep the
 buffered path as the default and make streaming opt-in.
 
-### 3.7 Per-user tracking: owner-side counters + decay
+### 3.7 Per-user tracking: owner-side counters + decay — **shipped (2026-12-04)**
 
 **Why deferred:** per-user-tracking plan §9 — attribution is shipped;
 owner-side counters are deferred; decay of stale buckets is deferred
 (the table is labeled "as of latest activity" meanwhile).
-**What it would do:**
+**What shipped:**
 
-- Owner-side cancel tracking: count cancellations attributed to the job
-  owner as well as the acting operator (currently operator-only).
-- Decay/eviction policy for stale buckets — e.g. fade or drop buckets
-  with no activity past N hours, or show "last seen" alongside.
-**Size:** small-medium. **Risk:** low-medium — changes which numbers the
-per-user table shows; keep the existing attribution semantics intact.
+- `UserTotals` gained `owner_cancellations: u64` and `last_active_at: Option<String>`
+  (ISO-8601, touched on every recorded event for the user).
+- Both cancel paths now record an owner-side cancellation
+  (`record_owner_cancellation`): the admin dashboard cancel attributes
+  `cancellations` (operator-side) to the acting admin and `owner_cancellations`
+  to the job owner; the caller-side async cancel attributes both to the owner.
+- `GET /dashboard/api/usage/users` carries `owner_cancellations` and
+  `last_active_at` per row.
+- Dashboard per-user table: `last seen HH:MM` pill per row (full ISO in the
+  tooltip); the owner-side counter is API-visible (not re-rendered — it would
+  widen an already dense table).
+- **Decay choice:** no bucket eviction — last-activity is exposed and labelled
+  instead; a decay/drop policy remains an explicit product decision and is
+  deliberately not built.
+**Size:** small. **Risk:** low (observability; spend paths unchanged).
 
 ### 3.8 Master key rotation automation — **shipped (2026-12-04)**
 
@@ -148,7 +157,7 @@ and add a dashboard hint when a bucket was evicted.
 1. ~~3.1 API keys — admin global view + admin revoke~~ ✅ shipped 2026-12-04
 2. ~~3.5 Async jobs cheap polling~~ ✅ shipped 2026-12-04
 3. ~~3.8 Master key rotation automation/runbook~~ ✅ shipped 2026-12-04
-4. **3.7 Per-user counters + decay** — metrics polish on a shipped feature.
+4. ~~3.7 Per-user counters + decay~~ ✅ shipped 2026-12-04
 5. **3.9 Per-user eviction policy** — same feature, small.
 6. **3.3 Audit log file destination** — ops feature; needs a decision on
    bounded/rotated storage.

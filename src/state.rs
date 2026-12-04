@@ -80,8 +80,14 @@ pub struct UserTotals {
     pub timeouts: u64,
     pub upstream_errors: u64,
     pub cancellations: u64,
+    /// Number of jobs owned by this user that were cancelled (by an admin or
+    /// by the owner via the async delete path). Operator-side attribution
+    /// lives in `cancellations`; this is the owner view.
+    pub owner_cancellations: u64,
     pub prompt: u64,
     pub completion: u64,
+    /// ISO-8601 time of the last recorded event for this user.
+    pub last_active_at: Option<String>,
 }
 
 impl UserTotals {
@@ -136,6 +142,11 @@ pub struct Metrics {
     per_model_tokens: Mutex<HashMap<(String, String), TokenTotals>>,
     /// Per-user totals, bounded to MAX_MODEL_QUEUES (lowest-requests eviction).
     per_user_tokens: Mutex<HashMap<String, UserTotals>>,
+}
+
+/// Stamps the last-activity timestamp of a user bucket.
+fn touch_last_active(entry: &mut UserTotals) {
+    entry.last_active_at = Some(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
 }
 
 impl Metrics {
@@ -230,6 +241,7 @@ impl Metrics {
         if entry.email.is_none() {
             entry.email = caller.email.clone();
         }
+        touch_last_active(entry);
         match event {
             CallerEvent::Requested => entry.requests += 1,
             CallerEvent::Queued => entry.queued += 1,
@@ -238,6 +250,32 @@ impl Metrics {
             CallerEvent::UpstreamError => entry.upstream_errors += 1,
             CallerEvent::Cancelled => entry.cancellations += 1,
         }
+    }
+
+    /// Increments the owner-side cancellation counter for the job owner.
+    /// Called from both cancel paths (admin dashboard cancel and caller-side
+    /// async cancel); the operator side of the cancellation is tracked
+    /// separately via `attribute(.., Cancelled)`.
+    pub fn record_owner_cancellation(&self, owner: &CallerIdentity) {
+        let mut per = self
+            .per_user_tokens
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !per.contains_key(&owner.subject) && per.len() >= MAX_MODEL_QUEUES {
+            if let Some(evict_key) = per
+                .iter()
+                .min_by_key(|(_, totals)| totals.requests)
+                .map(|(k, _)| k.clone())
+            {
+                per.remove(&evict_key);
+            }
+        }
+        let entry = per.entry(owner.subject.clone()).or_default();
+        if entry.email.is_none() {
+            entry.email = owner.email.clone();
+        }
+        entry.owner_cancellations += 1;
+        touch_last_active(entry);
     }
 
     /// Snapshot of per-user totals: specials (anonymous/break-glass) first,

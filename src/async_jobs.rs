@@ -609,6 +609,7 @@ pub async fn delete_job(
             );
             // Attribute the cancellation to the job owner.
             state.metrics.attribute(&pending.user, CallerEvent::Cancelled);
+            state.metrics.record_owner_cancellation(&pending.user);
             // Complete the response slot the collector waits on, with the same
             // 410 envelope the admin cancellation path produces.
             pending.respond.complete(error_json(

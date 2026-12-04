@@ -202,7 +202,9 @@ base router):
 
 - `waiting_jobs` per user: computed live from `state.pending_jobs()`.
 - `cancellations`: per-user cancellation count — see 5.7.
-- `idle`/`last_seen` hints: defer (documented as a follow-up).
+- ~~idle/last_seen hints~~ ✅ shipped 2026-12-04 — `last_active_at` per row
+  + dashboard `last seen` pill (no eviction; decay remains an explicit product
+  decision).
 
 ### 5.7 Cancellation audit tagging
 

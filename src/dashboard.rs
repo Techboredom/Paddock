@@ -39,7 +39,12 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
   td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
   section { background: #161b22; border: 1px solid #21262d; border-radius: 12px; padding: 16px 20px; margin-bottom: 20px; overflow-x: auto; }
   h2 { font-size: 15px; margin: 0 0 12px; color: #c9d1d9; }
-  .pill { display: inline-block; background: #1f6feb; color: #fff; border-radius: 99px; padding: 1px 8px; font-size: 11px; margin-left: 6px; }
+  .seen {
+  font-size: 11px;
+  opacity: 0.75;
+  margin-left: 6px;
+}
+.pill { display: inline-block; background: #1f6feb; color: #fff; border-radius: 99px; padding: 1px 8px; font-size: 11px; margin-left: 6px; }
   .empty { color: #8b949e; padding: 16px 0; text-align: center; }
   .user-create { display: flex; gap: 8px; margin-bottom: 12px; align-items: center; }
   .user-create input, .user-create select { background: #0d1117; border: 1px solid #30363d; border-radius: 8px; color: #e6edf3; padding: 8px 10px; font-size: 13px; font-family: inherit; outline: none; }
@@ -349,6 +354,13 @@ async function refreshPerUser() {
         marker.className = "pill";
         marker.textContent = u.kind;
         tdSubject.appendChild(marker);
+      }
+      if (u.last_active_at) {
+        const seen = document.createElement("span");
+        seen.className = "seen";
+        seen.textContent = "last seen " + u.last_active_at.slice(11, 16);
+        seen.title = "last activity: " + u.last_active_at;
+        tdSubject.appendChild(seen);
       }
       tr.appendChild(tdSubject);
       for (const val of [u.requests, u.prompt, u.completion, u.waiting_jobs,
@@ -841,6 +853,8 @@ pub async fn cancel_job(
                 let caller = crate::state::CallerIdentity::named(&actor, None);
                 state.metrics.attribute(&caller, crate::state::CallerEvent::Cancelled);
             }
+            // Also count this as an owner-side cancellation for the job owner.
+            state.metrics.record_owner_cancellation(&pending.user);
             pending.respond.complete(cancelled_response());
             Json(json!({ "status": "cancelled", "id": id })).into_response()
         }
@@ -884,10 +898,12 @@ pub async fn users_usage(
             "timeouts": totals.timeouts,
             "upstream_errors": totals.upstream_errors,
             "cancellations": totals.cancellations,
+            "owner_cancellations": totals.owner_cancellations,
             "prompt": totals.prompt,
             "completion": totals.completion,
             "total": totals.prompt + totals.completion,
             "waiting_jobs": waiting.get(subject.as_str()).copied().unwrap_or(0),
+            "last_active_at": totals.last_active_at,
         }));
     }
     Json(json!({ "users": rows })).into_response()

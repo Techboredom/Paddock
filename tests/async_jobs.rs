@@ -949,3 +949,87 @@ async fn cheap_poll_respects_owner_binding() {
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "anonymous cannot cheap-poll an owned job");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn caller_cancel_is_attributed_to_owner() {
+    let tmp = TempDir::new("owner-cancel");
+    let addr = spawn(slow_mock(Duration::from_millis(700))).await;
+    let app = build_router(Arc::new(AppState::new(test_config(addr, tmp.users_file())).unwrap()));
+    let admin_cookie = make_admin(app.clone()).await;
+
+    // Saturate the single global slot so the async job queues behind it.
+    let sync_task = tokio::spawn(send(
+        app.clone(),
+        Request::builder()
+            .method(Method::POST)
+            .uri("/api/chat")
+            .header("cookie", admin_cookie.clone())
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({ "model": "test", "messages": [] }).to_string(),
+            ))
+            .expect("request"),
+    ));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Admin submits an owner-bound job.
+    let submit_request = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/jobs")
+        .header("cookie", admin_cookie.clone())
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::json!({ "model": "test", "messages": [] }).to_string(),
+        ))
+        .expect("request");
+    let (status, _, body) = send(app.clone(), submit_request).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "submit; body={body}");
+    let envelope: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let token = envelope["job_id"].as_str().unwrap().to_string();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Owner cancels via the DELETE path.
+    let (status, _, body) = send(
+        app.clone(),
+        Request::builder()
+            .method(Method::DELETE)
+            .uri(format!("/v1/jobs/{token}"))
+            .header("cookie", admin_cookie.clone())
+            .body(Body::empty())
+            .expect("request"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "delete cancels; body={body}");
+    let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(value["cancelled"], true);
+
+    // The record stays; the owner can still poll and sees the 410 envelope.
+    let job = poll_until_done_with_cookie(app.clone(), &token, Some(&admin_cookie)).await;
+    assert_eq!(job["status"], "completed");
+    assert_eq!(job["response"]["status_code"].as_u64(), Some(410));
+
+    // The per-user snapshot shows the owner-side cancellation.
+    let (status, _, body) = send(
+        app.clone(),
+        get_with_cookie("/dashboard/api/usage/users", &admin_cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "snapshot reads; body={body}");
+    let snapshot: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let admin = snapshot["users"]
+        .as_array()
+        .expect("users")
+        .iter()
+        .find(|u| u["subject"] == "admin")
+        .expect("admin row");
+    assert!(
+        admin["owner_cancellations"].as_u64().unwrap_or(0) >= 1,
+        "owner-side cancellation attributed to admin; body={snapshot}"
+    );
+    assert!(
+        admin["last_active_at"].as_str().is_some(),
+        "last_active_at exposed; body={snapshot}"
+    );
+
+    let _ = sync_task.await;
+}

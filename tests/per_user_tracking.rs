@@ -420,3 +420,86 @@ async fn empty_snapshot_when_no_requests_yet() {
     let snapshot = per_user_snapshot(app.clone(), &cookie).await;
     assert_eq!(snapshot["users"].as_array().expect("users").len(), 0);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn owner_side_cancellation_and_last_seen() {
+    let tmp = TempDir::new("owner-cancel");
+    let addr = spawn(slow_mock(Duration::from_millis(500))).await;
+    let app = build_router(Arc::new(
+        AppState::new(local_config(addr, tmp.users_file())).unwrap(),
+    ));
+    let admin = make_admin(app.clone()).await;
+
+    // Create a named user and log in as them.
+    let (status, body, _headers) = send(
+        app.clone(),
+        Request::builder()
+            .method(Method::POST)
+            .uri("/dashboard/api/users")
+            .header("content-type", "application/json")
+            .header("cookie", admin.to_string())
+            .body(Body::from(
+                "{\"id\":\"alice\",\"password\":\"alice-password-123456\",\"role\":\"viewer\"}",
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert!(status.is_success(), "alice created: status={status} body={body}");
+    let (_, _, headers) = send(
+        app.clone(),
+        post_form("/dashboard/login", "username=alice&password=alice-password-123456"),
+    )
+    .await;
+    let alice = set_cookie(&headers, "paddock_oidc_session").expect("alice cookie");
+
+    // Occupy the single global slot with the admin so alice's job queues.
+    let first = tokio::spawn(send(app.clone(), chat_request_with_cookie("test", &admin)));
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let second = tokio::spawn(send(app.clone(), chat_request_with_cookie("test", &alice)));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Admin cancels alice's waiting job.
+    let (_, body, _) = send(app.clone(), get_with_cookie("/dashboard/api/jobs", &admin)).await;
+    let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let waiting: Vec<u64> = body["jobs"]
+        .as_array()
+        .expect("jobs")
+        .iter()
+        .filter_map(|j| j["id"].as_u64())
+        .collect();
+    assert!(!waiting.is_empty(), "a waiting job exists");
+
+    for job_id in waiting {
+        let (status, _, _) = send(
+            app.clone(),
+            delete_with_cookie(&format!("/dashboard/api/jobs/{job_id}"), &admin),
+        )
+        .await;
+        assert!(
+            status == StatusCode::OK || status == StatusCode::NOT_FOUND,
+            "cancel returns 200 or 404; got {status}"
+        );
+    }
+
+    let snapshot = per_user_snapshot(app.clone(), &admin).await;
+    let rows = named_rows(&snapshot);
+    let alice_row = rows.iter().find(|u| u["subject"] == "alice").expect("alice row");
+    let last_seen = alice_row["last_active_at"].as_str().map(str::to_string);
+    assert!(
+        last_seen.is_some(),
+        "last_active_at exposed for alice; body={snapshot}"
+    );
+    assert!(
+        alice_row["owner_cancellations"].as_u64().unwrap_or(0) >= 1,
+        "owner-side cancellation attributed to alice; body={snapshot}"
+    );
+    let admin_row = rows.iter().find(|u| u["subject"] == "admin").expect("admin row");
+    assert!(
+        admin_row["cancellations"].as_u64().unwrap_or(0) >= 1,
+        "operator-side cancellation attributed to admin; body={snapshot}"
+    );
+
+    let _ = first.await;
+    let _ = second.await;
+}
