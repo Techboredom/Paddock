@@ -838,3 +838,113 @@ async fn anonymous_job_stays_capability_only() {
     .await;
     assert_eq!(status, StatusCode::OK, "capability-only job can be deleted anonymously");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cheap_poll_returns_status_only() {
+    let tmp = TempDir::new("cheap-poll");
+    let addr = spawn(ollama_mock()).await;
+    let app = build_router(Arc::new(AppState::new(test_config(addr, tmp.users_file())).unwrap()));
+
+    let (token, _) = submit_job(app.clone(), "test").await;
+    let _ = poll_until_done(app.clone(), &token).await;
+
+    // status=min → minimal envelope.
+    let (status, _, body) = send(
+        app.clone(),
+        Request::builder()
+            .method(Method::GET)
+            .uri(format!("/v1/jobs/{token}?status=min"))
+            .body(Body::empty())
+            .expect("request"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "min poll; body={body}");
+    let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(value["job_id"], token);
+    assert_eq!(value["status"], "completed");
+    assert!(value.get("response").is_none(), "no buffered body; body={body}");
+    assert!(value.get("created_at").is_none(), "no timestamps; body={body}");
+    assert!(value.get("updated_at").is_none(), "no timestamps; body={body}");
+
+    // A full poll still carries the full envelope.
+    let (status, _, body) = send(
+        app.clone(),
+        Request::builder()
+            .method(Method::GET)
+            .uri(format!("/v1/jobs/{token}"))
+            .body(Body::empty())
+            .expect("request"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(value["status"], "completed");
+    assert!(value["response"].is_object(), "full poll still returns the stored body");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cheap_poll_rejects_unknown_status_values() {
+    let tmp = TempDir::new("cheap-poll-bad");
+    let addr = spawn(ollama_mock()).await;
+    let app = build_router(Arc::new(AppState::new(test_config(addr, tmp.users_file())).unwrap()));
+
+    let (token, _) = submit_job(app.clone(), "test").await;
+    let _ = poll_until_done(app.clone(), &token).await;
+
+    let (status, _, body) = send(
+        app.clone(),
+        Request::builder()
+            .method(Method::GET)
+            .uri(format!("/v1/jobs/{token}?status=bogus"))
+            .body(Body::empty())
+            .expect("request"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "bogus status mode; body={body}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cheap_poll_respects_owner_binding() {
+    let tmp = TempDir::new("cheap-poll-owner");
+    let addr = spawn(ollama_mock()).await;
+    let app = build_router(Arc::new(AppState::new(test_config(addr, tmp.users_file())).unwrap()));
+
+    // Owner-bound job (session cookie at submit → named caller).
+    let cookie = make_admin(app.clone()).await;
+    let submit_request = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/jobs")
+        .header("cookie", cookie.clone())
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::json!({ "model": "test", "messages": [] }).to_string(),
+        ))
+        .expect("request");
+    let (status, _, body) = send(app.clone(), submit_request).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let envelope: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let token = envelope["job_id"].as_str().unwrap().to_string();
+    let _ = poll_until_done_with_cookie(app.clone(), &token, Some(&cookie)).await;
+
+    // Owner's min-poll works.
+    let (status, _, body) = send(
+        app.clone(),
+        get_with_cookie(&format!("/v1/jobs/{token}?status=min"), &cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "owner min-polls; body={body}");
+    let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(value["status"], "completed");
+
+    // Anonymous min-poll → 404.
+    let (status, _, _) = send(
+        app.clone(),
+        Request::builder()
+            .method(Method::GET)
+            .uri(format!("/v1/jobs/{token}?status=min"))
+            .body(Body::empty())
+            .expect("request"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "anonymous cannot cheap-poll an owned job");
+}

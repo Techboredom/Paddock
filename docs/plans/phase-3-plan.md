@@ -1,6 +1,6 @@
 # Phase 3 — deferred items (consolidated)
 
-Status: **3.1 shipped (2026-12-04)** — admin global view + admin revoke. Companion design notes and the four
+Status: **3.1 and 3.5 shipped (2026-12-04)** — admin global view + admin revoke; cheap polling. Companion design notes and the four
 phase-1/2 plans (`per-user-tracking-plan`, `api-keys-plan`, `async-jobs-plan`,
 `user-model-plan`).
 
@@ -81,13 +81,13 @@ contract (consistent with sessions and metrics).
 "crash-losing by design" contract; needs a dedicated design pass, not an
 item to squeeze in.
 
-### 3.5 Async job cheap polling
+### 3.5 Async job cheap polling — **shipped (2026-12-04)**
 
 **Why deferred:** async-jobs plan §2/§9 (open question).
-**What it would do:** `GET /v1/jobs/{token}?status=min` returning only
-`{"job_id", "status"}` — cheap polling for the common case, avoiding the
-full envelope (including the buffered body) for clients that are only
-waiting for completion.
+**What shipped:** `GET /v1/jobs/{token}?status=min` returns `200` with just
+`{"job_id", "status"}` (no timestamps, no buffered body). Any other
+explicit `status` value → `400`. The owner-binding rule applies unchanged
+(owner mismatch or anonymous caller on an owner-bound job → 404).
 **Size:** small. **Risk:** low.
 
 ### 3.6 Async streaming
@@ -141,10 +141,9 @@ and add a dashboard hint when a bucket was evicted.
 ## Suggested order
 
 1. ~~3.1 API keys — admin global view + admin revoke~~ ✅ shipped 2026-12-04
-2. **3.8 Master key rotation automation/runbook** — same feature area,
+2. ~~3.5 Async jobs cheap polling~~ ✅ shipped 2026-12-04
+3. **3.8 Master key rotation automation/runbook** — same feature area,
    small adjacent work; documentation-first if desired.
-3. **3.5 Async jobs cheap polling** — small API addition, no contract
-   change; useful for any client polling in a loop.
 4. **3.7 Per-user counters + decay** — metrics polish on a shipped feature.
 5. **3.9 Per-user eviction policy** — same feature, small.
 6. **3.3 Audit log file destination** — ops feature; needs a decision on

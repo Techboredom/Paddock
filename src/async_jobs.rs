@@ -20,10 +20,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, Method, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use serde::Deserialize;
 use serde_json::json;
 
 use futures_util::StreamExt;
@@ -510,16 +511,41 @@ fn authorize_retrieval(
     }
 }
 
+#[derive(Deserialize)]
+pub struct StatusQuery {
+    status: Option<String>,
+}
+
 pub async fn get_job(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(token): Path<String>,
+    Query(params): Query<StatusQuery>,
 ) -> Response {
     let Some(job) = state.async_jobs.get(&token) else {
         return error_json(axum::http::StatusCode::NOT_FOUND, "unknown job");
     };
     if let Err(res) = authorize_retrieval(&state, &job, &headers) {
         return res;
+    }
+
+    // Cheap polling: `?status=min` returns just the status — no timestamps,
+    // no buffered body. Any other explicit value is rejected loudly.
+    match params.status.as_deref() {
+        None => {}
+        Some("min") => {
+            return Json(json!({
+                "job_id": job.token.as_str(),
+                "status": job.status.as_str(),
+            }))
+            .into_response()
+        }
+        Some(_) => {
+            return error_json(
+                axum::http::StatusCode::BAD_REQUEST,
+                "unsupported status mode; expected status=min or none",
+            )
+        }
     }
 
     let mut body = json!({

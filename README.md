@@ -266,6 +266,9 @@ default.
   identity owns the job can read or delete it — a mismatch returns 404
   exactly like an unknown token. Anonymous/break-glass submissions remain
   capability-token-only (the caller has no identity to bind).
+- `GET /v1/jobs/{token}?status=min` — cheap polling: `200` with just
+  `{"job_id", "status"}` (no timestamps, no buffered body). Any other
+  explicit `status` value → `400`. The owner-binding rule applies unchanged.
 - `DELETE /v1/jobs/{token}` — the capability-holding caller rescinds the
   job. If the job is still waiting, it is cancelled through the same
   mechanism as the admin dashboard cancel: `200` with

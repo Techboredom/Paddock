@@ -12,10 +12,11 @@ force.
 **Phase-2 items done (2026-12-04):** `running` status transition
 (`queued` → `running` at the dispatcher commit point → `completed`/`failed`),
 caller-side `DELETE /v1/jobs/{token}` (cancels waiting jobs; record-delete
-for running/resolved ones), dashboard async marker, and identity binding of
+for running/resolved ones), dashboard async marker, identity binding of
 retrieval tokens (jobs submitted with an authenticated credential — session
 or API key — are readable/deletable only by the owning caller; anonymous and
-break-glass submissions remain capability-token-only).
+break-glass submissions remain capability-token-only), and cheap polling via
+`GET /v1/jobs/{token}?status=min`.
 
 ## 1. Goal
 
