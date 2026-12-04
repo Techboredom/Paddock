@@ -231,6 +231,7 @@ Everything is configured via environment variables:
 | `PADDOCK_LOCAL_SESSION_TTL_SECS` | `28800` (8h) | Local-mode session lifetime in seconds (local mode only). |
 | `PADDOCK_USERS_FILE` | unset | Path to the local-mode users file (e.g. `/var/lib/paddock/users.json`). **Opt-in**: unset = local mode disabled. When set, local mode is active **only if OIDC is not configured** — set alongside OIDC the file is ignored (loudly) and users are managed in the provider. |
 | `PADDOCK_KEYS_FILE` | `/var/lib/paddock/api_keys.json` | Path of the encrypted API keys file. Unused in in-memory mode. |
+| `PADDOCK_KEYS_FILE_KEY` | unset | Optional 32-byte AES file-encryption key (hex or base64). Defaults to `PADDOCK_KEYS_MASTER_KEY`. Set this to rotate the file encryption key without invalidating tokens (the HMAC verifier key is unchanged). |
 | `PADDOCK_KEYS_MASTER_KEY` | unset | 32-byte master key (hex or base64) for encrypting the API keys file at rest. Unset (or `PADDOCK_KEYS_DEV_MODE=1`) = in-memory dev mode, loudly warned at startup, never persisted, restart invalidates all keys. |
 | `PADDOCK_KEYS_DEV_MODE` | unset | `1`/`true` forces in-memory mode even when a master key is set. |
 | `PADDOCK_ASYNC_JOBS_TTL_SECS` | `600` | How long a stored async job stays retrievable (after which it returns 404). |
@@ -335,6 +336,11 @@ keys card, and the mode is surfaced via `in_memory: true` on the keys list.
 `PADDOCK_KEYS_FILE` overrides the default file path
 (`/var/lib/paddock/api_keys.json`). The shared break-glass token never
 mints or owns keys.
+
+**Rotating the keys file encryption key** (operator runbook): mint nothing new — the files are re-encrypted in place.
+1. `POST /dashboard/api/admin/keys/rotate` with `{"new_file_key":"<64-char hex|44-char base64>"}`. The file is re-encrypted atomically (0600) under the new AES key; the token verifier (HMAC on `PADDOCK_KEYS_MASTER_KEY`) is unchanged, so existing keys keep working.
+2. Set `PADDOCK_KEYS_FILE_KEY` to the new key (or update `PADDOCK_KEYS_MASTER_KEY` for the next boot) and restart Paddock.
+3. The rotation is audited in the logs (records count, no key material). Rotating in-memory mode or to the current key is rejected with 400.
 
 **Local mode** (`PADDOCK_USERS_FILE` set, OIDC not configured): a file of
 argon2id-hashed users is the identity source. The dashboard is seeded by a

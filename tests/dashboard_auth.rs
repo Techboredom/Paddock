@@ -51,7 +51,7 @@ fn token_config(addr: SocketAddr, token: Option<&str>) -> Config {
         dashboard_token: token.map(|t| t.to_string()),
         oidc: None,
         users_file: None,
-        api_keys: paddock::config::ApiKeysConfig { file: std::path::PathBuf::from("/var/lib/paddock/api_keys.json"), master_key: None, dev_mode: false },
+        api_keys: paddock::config::ApiKeysConfig { file: std::path::PathBuf::from("/var/lib/paddock/api_keys.json"), master_key: None, file_key: None, dev_mode: false },
         async_jobs_ttl: Duration::from_secs(600),
         async_jobs_max: 512,
         async_jobs_max_body_bytes: 16 * 1024 * 1024,

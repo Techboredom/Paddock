@@ -241,7 +241,7 @@ pub fn test_config(issuer: &str, token: Option<&str>) -> Config {
             session_ttl_secs: 3600,
         }),
         users_file: None,
-        api_keys: paddock::config::ApiKeysConfig { file: std::path::PathBuf::from("/var/lib/paddock/api_keys.json"), master_key: None, dev_mode: false },
+        api_keys: paddock::config::ApiKeysConfig { file: std::path::PathBuf::from("/var/lib/paddock/api_keys.json"), master_key: None, file_key: None, dev_mode: false },
         async_jobs_ttl: Duration::from_secs(600),
         async_jobs_max: 512,
         async_jobs_max_body_bytes: 16 * 1024 * 1024,

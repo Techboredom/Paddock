@@ -28,6 +28,29 @@ use sha2::Sha256;
 
 /// The fixed token prefix; also what every token must start with to parse.
 pub const TOKEN_PREFIX: &str = "paddock_";
+
+/// Failures from `KeyStore::rotate_file_key`, distinguished for the HTTP layer.
+#[derive(Debug)]
+pub enum RotateFileKeyError {
+    /// Rotation is only available in encrypted mode (the store is in-memory).
+    InMemoryMode,
+    /// The supplied key equals the current file key.
+    SameKey,
+    /// Everything else (IO, serialization).
+    Io(anyhow::Error),
+}
+
+impl std::fmt::Display for RotateFileKeyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RotateFileKeyError::InMemoryMode => write!(f, "rotation is only available in encrypted mode (keys are in-memory only)"),
+            RotateFileKeyError::SameKey => write!(f, "new key matches the current file key"),
+            RotateFileKeyError::Io(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+impl std::error::Error for RotateFileKeyError {}
 /// `<id>` length: 4 random bytes → 6 base64url chars.
 const ID_LEN: usize = 6;
 const SECRET_BYTES: usize = 32;
@@ -108,9 +131,15 @@ pub enum KeyMode {
 pub struct KeyStore {
     file: PathBuf,
     mode: KeyMode,
-    /// 32-byte master key. In InMemory mode this is a throwaway per-boot key
-    /// (never persisted); in Encrypted mode it is the operator-provided key.
+    /// 32-byte master key — the HMAC verifier key. In InMemory mode this is a
+    /// throwaway per-boot key (never persisted); in Encrypted mode it is the
+    /// operator-provided key. Never rotated independently of the token
+    /// verifier; see `rotate_file_key` for the AES file-encryption rotation.
     master_key: [u8; 32],
+    /// 32-byte AES file-encryption key. Defaults to `master_key` (the
+    /// backwards-compatible layout). Rotated by `rotate_file_key` without
+    /// affecting token verification.
+    file_key: std::sync::Mutex<[u8; 32]>,
     records: std::sync::Mutex<HashMap<String, KeyRecord>>,
 }
 
@@ -163,25 +192,50 @@ fn chrono_now() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
+/// Atomically writes `raw` to `path` (tmp → fsync → rename, mode 0600).
+fn atomic_write(path: &std::path::Path, raw: &str) -> Result<()> {
+    let tmp = path.with_extension("json.tmp");
+    {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp)
+            .with_context(|| format!("failed to open {}", tmp.display()))?;
+        file.write_all(raw.as_bytes())
+            .with_context(|| format!("failed to write {}", tmp.display()))?;
+        file.sync_all()
+            .with_context(|| format!("failed to fsync {}", tmp.display()))?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("failed to chmod 0600 {}", tmp.display()))?;
+    }
+    std::fs::rename(&tmp, path)
+        .with_context(|| format!("failed to rename {} into place", tmp.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = std::fs::metadata(path)?;
+        if meta.permissions().mode() & 0o777 != 0o600 {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    Ok(())
+}
+
 impl KeyStore {
     /// Loads the store. In Encrypted mode the file is read (missing → empty
     /// store; corrupt/unparseable/wrong-version → hard error). In InMemory
     /// mode the file is never touched, regardless of its presence.
-    pub fn load(file: PathBuf, mode: KeyMode, master_key: Option<&[u8; 32]>) -> Result<Self> {
-        let records = match mode {
-            KeyMode::Encrypted => {
-                let master = master_key.expect("encrypted mode requires a master key");
-                if !file.exists() {
-                    HashMap::new()
-                } else {
-                    let raw = std::fs::read_to_string(&file)
-                        .with_context(|| format!("failed to read keys file {}", file.display()))?;
-                    Self::decrypt_file(&raw, master)
-                        .with_context(|| format!("keys file {} is corrupt", file.display()))?
-                }
-            }
-            KeyMode::InMemory => HashMap::new(),
-        };
+    pub fn load(
+        file: PathBuf,
+        mode: KeyMode,
+        master_key: Option<&[u8; 32]>,
+        file_key: Option<&[u8; 32]>,
+    ) -> Result<Self> {
         let master = master_key.cloned().unwrap_or_else(|| {
             // Throwaway per-boot master for the in-memory fallback. Never
             // persisted; a restart invalidates every key (documented).
@@ -189,16 +243,79 @@ impl KeyStore {
             rand::thread_rng().fill_bytes(&mut bytes);
             bytes
         });
+        let file_key = file_key.cloned().unwrap_or(master);
+        let records = match mode {
+            KeyMode::Encrypted => {
+                if !file.exists() {
+                    HashMap::new()
+                } else {
+                    let raw = std::fs::read_to_string(&file)
+                        .with_context(|| format!("failed to read keys file {}", file.display()))?;
+                    Self::decrypt_file(&raw, &file_key)
+                        .with_context(|| format!("keys file {} is corrupt", file.display()))?
+                }
+            }
+            KeyMode::InMemory => HashMap::new(),
+        };
         Ok(Self {
             file,
             mode,
             master_key: master,
+            file_key: std::sync::Mutex::new(file_key),
             records: std::sync::Mutex::new(records),
         })
     }
 
     pub fn mode(&self) -> KeyMode {
         self.mode
+    }
+
+    /// The current AES file-encryption key.
+    fn file_key(&self) -> [u8; 32] {
+        *self.file_key.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Rotated the AES file-encryption key (in-memory + file on disk).
+    /// The token verifier (HMAC, keyed by `master_key`) is unchanged, so
+    /// existing keys keep verifying. Atomic write; on failure the in-memory
+    /// key is left unchanged. Returns the number of records re-encrypted.
+    pub fn rotate_file_key(&self, new_key: [u8; 32]) -> std::result::Result<usize, RotateFileKeyError> {
+        if self.mode != KeyMode::Encrypted {
+            return Err(RotateFileKeyError::InMemoryMode);
+        }
+        let old_key = self.file_key();
+        if old_key == new_key {
+            return Err(RotateFileKeyError::SameKey);
+        }
+        // Capture the in-memory records, re-encrypt with the new key, and
+        // swap in-memory only after the write succeeds.
+        let records: Vec<KeyRecord> = {
+            let guard = self.records.lock().unwrap_or_else(|p| p.into_inner());
+            guard.values().cloned().collect()
+        };
+        let count = records.len();
+        let raw = {
+            let nonce = random_nonce();
+            let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&new_key));
+            let payload = serde_json::to_string(&PayloadFile {
+                version: 1,
+                records,
+            }).map_err(|e| RotateFileKeyError::Io(anyhow::anyhow!(e)))?;
+            let ciphertext = cipher
+                .encrypt(
+                    Nonce::from_slice(&nonce),
+                    Payload { msg: payload.as_bytes(), aad: &[] },
+                )
+                .map_err(|e| RotateFileKeyError::Io(anyhow::anyhow!("failed to encrypt keys file: {e}")))?;
+            serde_json::to_string_pretty(&EncryptedFile {
+                version: 1,
+                nonce: B64.encode(nonce),
+                ciphertext: B64.encode(ciphertext),
+            }).map_err(|e| RotateFileKeyError::Io(anyhow::anyhow!(e)))?
+        };
+        atomic_write(&self.file, &raw).map_err(RotateFileKeyError::Io)?;
+        *self.file_key.lock().unwrap_or_else(|p| p.into_inner()) = new_key;
+        Ok(count)
     }
 
     pub fn file(&self) -> &std::path::Path {
@@ -333,7 +450,8 @@ impl KeyStore {
             records: records.values().cloned().collect(),
         })?;
         let nonce = random_nonce();
-        let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&self.master_key));
+        let file_key = self.file_key();
+        let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&file_key));
         let ciphertext = cipher
             .encrypt(
                 Nonce::from_slice(&nonce),
@@ -345,36 +463,7 @@ impl KeyStore {
             nonce: B64.encode(nonce),
             ciphertext: B64.encode(ciphertext),
         })?;
-        let tmp = self.file.with_extension("json.tmp");
-        {
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&tmp)
-                .with_context(|| format!("failed to open {}", tmp.display()))?;
-            file.write_all(raw.as_bytes())
-                .with_context(|| format!("failed to write {}", tmp.display()))?;
-            file.sync_all()
-                .with_context(|| format!("failed to fsync {}", tmp.display()))?;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
-                .with_context(|| format!("failed to chmod 0600 {}", tmp.display()))?;
-        }
-        std::fs::rename(&tmp, &self.file)
-            .with_context(|| format!("failed to rename {} into place", tmp.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let meta = std::fs::metadata(&self.file)?;
-            if meta.permissions().mode() & 0o777 != 0o600 {
-                std::fs::set_permissions(&self.file, std::fs::Permissions::from_mode(0o600))?;
-            }
-        }
-        Ok(())
+        atomic_write(&self.file, &raw)
     }
 
     fn persist(&self) -> Result<()> {
@@ -459,7 +548,7 @@ mod tests {
 
     #[test]
     fn in_memory_store_mint_validate_revoke() {
-        let store = KeyStore::load(temp_file("memory"), KeyMode::InMemory, None).unwrap();
+        let store = KeyStore::load(temp_file("memory"), KeyMode::InMemory, None, None).unwrap();
         let minted = store
             .mint("alice", Some("alice@example.com"), "admin", "alice")
             .unwrap();
@@ -488,8 +577,8 @@ mod tests {
         let store = KeyStore::load(
             temp_file("missing"),
             KeyMode::Encrypted,
-            Some(&TEST_MASTER),
-        )
+            Some(&TEST_MASTER), None)
+        
         .unwrap();
         assert_eq!(store.len(), 0);
     }
@@ -498,7 +587,7 @@ mod tests {
     fn tampered_file_fails_load() {
         let file = temp_file("tampered");
         std::fs::write(&file, b"{ not json").unwrap();
-        let result = KeyStore::load(file.clone(), KeyMode::Encrypted, Some(&TEST_MASTER));
+        let result = KeyStore::load(file.clone(), KeyMode::Encrypted, Some(&TEST_MASTER), None);
         assert!(result.is_err(), "corrupt file fails startup");
         let _ = std::fs::remove_file(&file);
     }
@@ -506,13 +595,13 @@ mod tests {
     #[test]
     fn wrong_master_key_fails_decrypt() {
         let file = temp_file("wrong-key");
-        let alice = KeyStore::load(file.clone(), KeyMode::Encrypted, Some(&TEST_MASTER)).unwrap();
+        let alice = KeyStore::load(file.clone(), KeyMode::Encrypted, Some(&TEST_MASTER), None).unwrap();
         alice
             .mint("alice", None, "admin", "alice")
             .unwrap();
 
         let bob = [0x99u8; 32];
-        let result = KeyStore::load(file.clone(), KeyMode::Encrypted, Some(&bob));
+        let result = KeyStore::load(file.clone(), KeyMode::Encrypted, Some(&bob), None);
         assert!(result.is_err(), "wrong master key fails decryption");
         let _ = std::fs::remove_file(&file);
     }
@@ -520,10 +609,10 @@ mod tests {
     #[test]
     fn minted_file_round_trips() {
         let file = temp_file("roundtrip");
-        let store = KeyStore::load(file.clone(), KeyMode::Encrypted, Some(&TEST_MASTER)).unwrap();
+        let store = KeyStore::load(file.clone(), KeyMode::Encrypted, Some(&TEST_MASTER), None).unwrap();
         let minted = store.mint("alice", Some("a@b.c"), "admin", "alice").unwrap();
 
-        let reloaded = KeyStore::load(file.clone(), KeyMode::Encrypted, Some(&TEST_MASTER)).unwrap();
+        let reloaded = KeyStore::load(file.clone(), KeyMode::Encrypted, Some(&TEST_MASTER), None).unwrap();
         let record = reloaded.validate(&minted.token).expect("token validates after reload");
         assert_eq!(record.subject, "alice");
         assert_eq!(record.email.as_deref(), Some("a@b.c"));

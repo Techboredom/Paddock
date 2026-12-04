@@ -8,6 +8,7 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::state::{is_special_subject, AppState};
@@ -957,6 +958,56 @@ pub async fn admin_keys_list(
 
 /// DELETE /dashboard/api/admin/keys/{id} — revoke any user's key. Admin-only
 /// (middleware gate + in-handler check). Unknown ids return 404.
+#[derive(Deserialize)]
+pub struct RotateAdminKeysBody {
+    pub new_file_key: String,
+}
+
+/// POST /dashboard/api/admin/keys/rotate — re-encrypts the keys file with a
+/// new AES file key. Admin-only. The HMAC verifier key (master key) is
+/// unchanged, so existing keys keep verifying. The new key is not stored in
+/// the file, is never logged, and must be set as `PADDOCK_KEYS_FILE_KEY`
+/// before restarting.
+pub async fn admin_keys_rotate(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<RotateAdminKeysBody>,
+) -> Response {
+    if let Err(res) = require_admin(&state, &headers) {
+        return res;
+    }
+    let new_key = match crate::config::decode_32_bytes(&body.new_file_key) {
+        Some(key) => key,
+        None => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "new_file_key must be 32 bytes, hex (64 chars) or base64 (44 chars) encoded" })),
+            )
+                .into_response()
+        }
+    };
+    match state.api_keys.rotate_file_key(new_key) {
+        Ok(count) => {
+            tracing::info!(records = count, "API keys file rotated");
+            Json(json!({ "rotated": true, "records": count })).into_response()
+        }
+        Err(e @ crate::api_keys::RotateFileKeyError::InMemoryMode)
+        | Err(e @ crate::api_keys::RotateFileKeyError::SameKey) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+        Err(e) => {
+            tracing::warn!(error = %e, "failed to rotate API keys file");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "failed to rotate API keys file" })),
+            )
+                .into_response()
+        }
+    }
+}
+
 pub async fn admin_keys_revoke(
     State(state): State<Arc<AppState>>,
     headers: axum::http::HeaderMap,

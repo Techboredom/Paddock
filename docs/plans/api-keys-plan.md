@@ -40,7 +40,7 @@ automatic expiry, multi-node key sync (single-node), self-service rotation.
 | Key id secrecy | Not secret; a routing tag only, `paddock_<id>_<secret>` format. |
 | Rate limit on bearer path | **Defer** (follow-up); 256-bit tokens make it low-value. |
 | Dashboard scope phase 2 | Owner-only keys; admin view is a follow-up. |
-| Master key rotation | Deferred; documented manual re-encryption pass. |
+| Master key rotation | **Shipped (2026-12-04)**: `PADDOCK_KEYS_FILE_KEY` + in-app rotate route — see `docs/plans/phase-3-plan.md` §3.8. |
 
 ## 5. Implementation
 
@@ -252,8 +252,10 @@ Integration (`tests/api_keys.rs`):
 
 ## 9. Risks / open questions
 
-- **Master key ops**: must live in env/k8s secret; rotation is manual
-  (re-encrypt pass) — documented as such; automate later.
+- **Master key ops**: must live in env/k8s secret; rotation is operator-
+  driven via `POST /dashboard/api/admin/keys/rotate` (see
+  `docs/plans/phase-3-plan.md` §3.8) — in-memory rotations apply immediately
+  to new writes; the file is durable on the next restart.
 - **`last_used_at` best-effort**: only written on mint/revoke/startup;
   per-request touch is in-memory only (no synchronous disk write) — the
   trade-off is documented, not hidden.

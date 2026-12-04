@@ -32,6 +32,7 @@ fn local_config(addr: SocketAddr, users_file: PathBuf) -> Config {
         api_keys: ApiKeysConfig {
             file: users_file.with_file_name("api_keys.json"),
             master_key: None,
+            file_key: None,
             dev_mode: false,
         },
         async_jobs_ttl: Duration::from_secs(600),

@@ -134,6 +134,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(dashboard::admin_keys_list),
         )
         .route(
+            "/dashboard/api/admin/keys/rotate",
+            post(dashboard::admin_keys_rotate),
+        )
+        .route(
             "/dashboard/api/admin/keys/{id}",
             delete(dashboard::admin_keys_revoke),
         )

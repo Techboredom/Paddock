@@ -579,8 +579,13 @@ fn load_api_keys_store(cfg: &Config) -> Result<Arc<KeyStore>> {
     let mode = if encrypted { KeyMode::Encrypted } else { KeyMode::InMemory };
     if encrypted {
         let master = cfg.api_keys.master_key.unwrap();
-        let store = KeyStore::load(cfg.api_keys.file.clone(), mode, Some(&master))
-            .with_context(|| format!("failed to load API keys file {}", cfg.api_keys.file.display()))?;
+        let store = KeyStore::load(
+            cfg.api_keys.file.clone(),
+            mode,
+            Some(&master),
+            cfg.api_keys.file_key.as_ref().map(|k| k as &[u8; 32]),
+        )
+        .with_context(|| format!("failed to load API keys file {}", cfg.api_keys.file.display()))?;
         tracing::info!(path = %cfg.api_keys.file.display(), mode = "encrypted", keys = store.len(), "API keys store loaded");
         Ok(Arc::new(store))
     } else {
@@ -591,7 +596,7 @@ fn load_api_keys_store(cfg: &Config) -> Result<Arc<KeyStore>> {
         tracing::warn!(
             "PADDOCK_KEYS_MASTER_KEY is unset (or PADDOCK_KEYS_DEV_MODE=1); API keys are in-memory only, nothing is persisted and every restart invalidates all keys"
         );
-        let store = KeyStore::load(cfg.api_keys.file.clone(), KeyMode::InMemory, None)
+        let store = KeyStore::load(cfg.api_keys.file.clone(), KeyMode::InMemory, None, None)
             .context("failed to initialize in-memory API keys store")?;
         Ok(Arc::new(store))
     }

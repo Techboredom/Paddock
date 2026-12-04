@@ -68,8 +68,15 @@ pub struct Config {
 pub struct ApiKeysConfig {
     /// Path of the encrypted keys file.
     pub file: PathBuf,
-    /// Decoded 32-byte master key. `None` → in-memory dev mode.
+    /// Decoded 32-byte master key (HMAC verifier key). `None` → in-memory
+    /// dev mode.
     pub master_key: Option<[u8; 32]>,
+    /// Optional separate 32-byte AES file-encryption key (`PADDOCK_KEYS_FILE_KEY`).
+    /// Defaults to `master_key` when unset — the file is then encrypted under
+    /// the master key (backwards compatible). Rotating this key re-encrypts
+    /// the file without affecting token verification (HMAC stays on the
+    /// master key).
+    pub file_key: Option<[u8; 32]>,
     /// When true, forces in-memory dev mode even if the master key is set.
     pub dev_mode: bool,
 }
@@ -376,10 +383,22 @@ fn read_api_keys_config() -> Result<ApiKeysConfig> {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(RECOMMENDED_KEYS_FILE));
     let master_key = read_master_key()?;
+    let file_key = read_file_key()?;
     let dev_mode = env_opt_str("PADDOCK_KEYS_DEV_MODE", None)
         .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off" | ""))
         .unwrap_or(false);
-    Ok(ApiKeysConfig { file, master_key, dev_mode })
+    Ok(ApiKeysConfig { file, master_key, file_key, dev_mode })
+}
+
+fn read_file_key() -> Result<Option<[u8; 32]>> {
+    let Some(raw) = env_opt_str("PADDOCK_KEYS_FILE_KEY", None) else {
+        return Ok(None);
+    };
+    let decoded = decode_32_bytes(&raw)
+        .ok_or_else(|| {
+            anyhow::anyhow!("PADDOCK_KEYS_FILE_KEY must be 32 bytes, hex (64 chars) or base64 (44 chars) encoded")
+        })?;
+    Ok(Some(decoded))
 }
 
 fn read_master_key() -> Result<Option<[u8; 32]>> {
@@ -394,7 +413,7 @@ fn read_master_key() -> Result<Option<[u8; 32]>> {
 }
 
 /// Decodes a 32-byte value from hex (64 chars) or base64 (44 chars).
-fn decode_32_bytes(raw: &str) -> Option<[u8; 32]> {
+pub(crate) fn decode_32_bytes(raw: &str) -> Option<[u8; 32]> {
     let raw = raw.trim();
     if raw.len() == 64 {
         if let Ok(bytes) = hex::decode(raw) {
@@ -459,6 +478,7 @@ mod tests {
             api_keys: ApiKeysConfig {
                 file: PathBuf::from(RECOMMENDED_KEYS_FILE),
                 master_key: None,
+                file_key: None,
                 dev_mode: false,
             },
             async_jobs_ttl: Duration::from_secs(600),

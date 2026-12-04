@@ -122,6 +122,7 @@ fn test_config(
         api_keys: ApiKeysConfig {
             file: keys_file,
             master_key,
+            file_key: None,
             dev_mode: false,
         },
         async_jobs_ttl: Duration::from_secs(600),
@@ -406,6 +407,7 @@ async fn encrypted_file_round_trip_and_permissions() {
         tmp.keys_file(),
         paddock::api_keys::KeyMode::Encrypted,
         Some(&master_key()),
+        None,
     )
     .expect("reload succeeds");
     let record = store.validate(&token).expect("token validates after reload");
@@ -770,4 +772,182 @@ async fn admin_routes_reject_viewer_and_anonymous() {
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "anonymous blocked from admin list");
+}
+
+#[tokio::test]
+async fn admin_can_rotate_file_key_and_tokens_still_verify() {
+    let tmp = TempDir::new("rotate");
+    let addr = spawn(ollama_mock()).await;
+    let app = build_router(Arc::new(
+        AppState::new(test_config(addr, tmp.users_file(), tmp.keys_file(), Some(master_key())))
+            .unwrap(),
+    ));
+    let admin_cookie = make_admin(app.clone()).await;
+    let (_id, token) = mint_key(app.clone(), &admin_cookie).await;
+
+    // Rotate the file key via the admin route.
+    let new_file_key = format!("{:02x}", 0x33u8).repeat(32);
+    let (status, _, body) = send(
+        app.clone(),
+        post_with_cookie(
+            "/dashboard/api/admin/keys/rotate",
+            &admin_cookie,
+            &format!(r#"{{"new_file_key":"{new_file_key}"}}"#),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "rotate succeeds; body={body}");
+    let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(value["rotated"], true);
+    assert_eq!(value["records"], 1);
+
+    // The old key-based file does not open with the OLD master key; it does
+    // open with the new file key.
+    let raw = std::fs::read_to_string(tmp.keys_file()).expect("file readable");
+    let old_decrypt = paddock::api_keys::KeyStore::load(
+        tmp.keys_file(),
+        paddock::api_keys::KeyMode::Encrypted,
+        Some(&master_key()),
+        None,
+    );
+    assert!(old_decrypt.is_err(), "old file key no longer opens the file");
+
+    let new_key_bytes: [u8; 32] = hex_decode_32(&new_file_key);
+    let new_store = paddock::api_keys::KeyStore::load(
+        tmp.keys_file(),
+        paddock::api_keys::KeyMode::Encrypted,
+        Some(&master_key()),
+        Some(&new_key_bytes),
+    )
+    .expect("new file key opens the file");
+    let record = new_store.validate(&token).expect("token still validates after rotation");
+    assert_eq!(record.subject, "admin");
+
+    // The live app still verifies the token (HMAC key unchanged).
+    let (status, _, _) = send(app.clone(), chat_request("test", Some(&token))).await;
+    assert_eq!(status, StatusCode::OK, "token verifies after rotation");
+
+    // File permissions are still 0600.
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(tmp.keys_file()).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "rotated file stays 0600");
+
+    // Keep `raw` referenced (silence unused).
+    let _ = raw;
+}
+
+fn hex_decode_32(hex: &str) -> [u8; 32] {
+    let mut bytes = Vec::new();
+    let mut raw = hex;
+    while !raw.is_empty() {
+        bytes.push(u8::from_str_radix(&raw[..2], 16).unwrap());
+        raw = &raw[2..];
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&bytes);
+    out
+}
+
+#[tokio::test]
+async fn rotation_rejects_bad_input_and_is_admin_only() {
+    let tmp = TempDir::new("rotate-gates");
+    let addr = spawn(ollama_mock()).await;
+    let app = build_router(Arc::new(
+        AppState::new(test_config(addr, tmp.users_file(), tmp.keys_file(), Some(master_key())))
+            .unwrap(),
+    ));
+    let admin_cookie = make_admin(app.clone()).await;
+
+    // Bogus key → 400.
+    let (status, _, body) = send(
+        app.clone(),
+        post_with_cookie(
+            "/dashboard/api/admin/keys/rotate",
+            &admin_cookie,
+            r#"{"new_file_key":"not-a-key"}"#,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "bogus key rejected; body={body}");
+
+    // The records are visible under the unchanged master key.
+    let store = paddock::api_keys::KeyStore::load(
+        tmp.keys_file(),
+        paddock::api_keys::KeyMode::Encrypted,
+        Some(&master_key()),
+        None,
+    )
+    .expect("store still loads");
+    assert_eq!(store.len(), 0);
+
+    // Rotating to the SAME key as the current file key → 400.
+    let master = master_key();
+    let same_key_hex = hex::encode(master);
+    let (status, _, body) = send(
+        app.clone(),
+        post_with_cookie(
+            "/dashboard/api/admin/keys/rotate",
+            &admin_cookie,
+            &format!(r#"{{"new_file_key":"{same_key_hex}"}}"#),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "same key rejected; body={body}");
+
+    // Viewer → 403.
+    let (status, _, _) = send(
+        app.clone(),
+        post_with_cookie(
+            "/dashboard/api/users",
+            &admin_cookie,
+            "{\"id\":\"viewer\",\"password\":\"viewer-password-123456\",\"role\":\"viewer\"}",
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (_, headers, _) = send(
+        app.clone(),
+        post_form("/dashboard/login", "username=viewer&password=viewer-password-123456"),
+    )
+    .await;
+    let viewer_cookie = set_cookie(&headers, "paddock_oidc_session").expect("viewer cookie");
+    let (status, _, _) = send(
+        app.clone(),
+        post_with_cookie(
+            "/dashboard/api/admin/keys/rotate",
+            &viewer_cookie,
+            r#"{"new_file_key":"3333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333"}"#,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "viewer blocked from rotation");
+
+    // Anonymous → 401.
+    let (status, _, _) = send(
+        app.clone(),
+        post_with_cookie("/dashboard/api/admin/keys/rotate", "", r#"{"new_file_key":""}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "anonymous blocked from rotation");
+}
+
+#[tokio::test]
+async fn rotation_is_unavailable_in_memory_mode() {
+    let tmp = TempDir::new("rotate-memory");
+    let addr = spawn(ollama_mock()).await;
+    let mut cfg = test_config(addr, tmp.users_file(), tmp.keys_file(), None);
+    cfg.api_keys.dev_mode = true;
+    let app = build_router(Arc::new(AppState::new(cfg).unwrap()));
+    let admin_cookie = make_admin(app.clone()).await;
+
+    let (status, _, body) = send(
+        app.clone(),
+        post_with_cookie(
+            "/dashboard/api/admin/keys/rotate",
+            &admin_cookie,
+            r#"{"new_file_key":"3333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333"}"#,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "in-memory mode → 400; body={body}");
 }
