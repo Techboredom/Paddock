@@ -17,6 +17,8 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
+chrono = "0.4"
+argon2 = { version = "0.5.3", features = ["password-hash", "std"] }
 axum = "0.8"
 futures-core = "0.3"
 openidconnect = "4.0.1"
@@ -27,12 +29,16 @@ tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal
 tower-http = { version = "0.6", features = ["cors", "limit", "trace"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+hmac = "0.12"
+sha2 = "0.10"
+aes-gcm = "0.10"
+base64 = "0.23"
+hex = "0.4"
+rand = "0.8"
+futures-util = { version = "0.3.34", default-features = false }
 
 [dev-dependencies]
-base64 = "0.23.1"
-chrono = "0.4.45"
 http-body-util = "0.1"
-rand = "0.8"
 rsa = "0.9.10"
 tower = { version = "0.5", features = ["util"] }
 url = "2.5.9"

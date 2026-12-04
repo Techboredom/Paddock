@@ -1,6 +1,13 @@
 # User model with multiple roles — design notes
 
 Status: **notes / proposal; OIDC (Keycloak) is now implemented** (2026-11-29).
+**Decision (2026-11-29):** both auth paths are kept — OIDC (when configured)
+is the primary identity source; the local argon2 password file is the
+fallback for deployments without an OIDC provider, and is disabled
+(loudly) when OIDC is enabled. **Both paths work for both surfaces** (the
+dashboard/app and the inference path). User management happens **in the
+app only** — admin-only `/dashboard/api/users*` routes and UI, no CLI.
+See `docs/plans/user-model-plan.md`.
 This plan covers the remaining RBAC/user-model work; the OIDC auth backend —
 which this plan once listed as out-of-scope — now exists behind the same
 middleware (`src/oidc.rs`).

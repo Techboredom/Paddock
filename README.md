@@ -228,12 +228,63 @@ Everything is configured via environment variables:
 | `PADDOCK_OIDC_ADMIN_GROUP` | `paddock-admin` | Keycloak group mapped to the `admin` role. |
 | `PADDOCK_OIDC_OPERATOR_GROUP` | `paddock-operator` | Keycloak group mapped to the `operator` role. |
 | `PADDOCK_OIDC_SESSION_TTL_SECS` | `28800` (8h) | OIDC session lifetime in seconds. |
+| `PADDOCK_LOCAL_SESSION_TTL_SECS` | `28800` (8h) | Local-mode session lifetime in seconds (local mode only). |
+| `PADDOCK_USERS_FILE` | unset | Path to the local-mode users file (e.g. `/var/lib/paddock/users.json`). **Opt-in**: unset = local mode disabled. When set, local mode is active **only if OIDC is not configured** — set alongside OIDC the file is ignored (loudly) and users are managed in the provider. |
+| `PADDOCK_KEYS_FILE` | `/var/lib/paddock/api_keys.json` | Path of the encrypted API keys file. Unused in in-memory mode. |
+| `PADDOCK_KEYS_MASTER_KEY` | unset | 32-byte master key (hex or base64) for encrypting the API keys file at rest. Unset (or `PADDOCK_KEYS_DEV_MODE=1`) = in-memory dev mode, loudly warned at startup, never persisted, restart invalidates all keys. |
+| `PADDOCK_KEYS_DEV_MODE` | unset | `1`/`true` forces in-memory mode even when a master key is set. |
+| `PADDOCK_ASYNC_JOBS_TTL_SECS` | `600` | How long a stored async job stays retrievable (after which it returns 404). |
+| `PADDOCK_ASYNC_JOBS_MAX` | `512` | Max stored async jobs; the oldest are evicted beyond this. |
+| `PADDOCK_ASYNC_JOBS_MAX_BODY_BYTES` | `16777216` (16 MiB) | Hard cap on the buffered body per async job; larger responses are stored as a 502-style error envelope. |
 | `RUST_LOG` | `info,paddock=debug` | Log filter (e.g. `debug`, `paddock=trace`). |
 
 The legacy `PADDOK_*` spellings are still honored (with a warning logged) for
 backwards compatibility; prefer the `PADDOCK_*` names. `PADDOCK_UPSTREAM_TIMEOUT_SECS`
 bounds the whole upstream request, including the streaming body — long-running
 `stream: true` generations are cut off at that limit.
+
+## Async jobs
+
+Clients can fire an inference request, disconnect, and pick the result up
+later — the job is queued, forwarded, buffered, and stored. The sync path
+(`POST /api/chat`, `/v1/chat/completions`, …) is unchanged and remains the
+default.
+
+- `POST /v1/jobs` — submits an inference request. Body: the same JSON a sync
+  request accepts (`model` + messages). **Async jobs target the
+  OpenAI-compatible endpoint `/v1/chat/completions`** — native Ollama paths
+  are not supported on the async path (phase 1). Returns `202` immediately
+  with `{"job_id", "status": "queued", "poll_url", "expires_in_secs"}`. No
+  client connection is held — a disconnect is harmless.
+- `GET /v1/jobs/{token}` — retrieves the job. `200` with
+  `{"job_id", "status", "created_at", "updated_at", "response"?}` where
+  `status` is `queued`/`running`/`completed`/`failed` and `response` (only
+  when completed) carries `{status_code, content_type, body, body_encoding}`
+  — body as `utf8` when valid, else `base64`. `404` for unknown, expired, or
+  foreign tokens (never distinguishes). Jobs submitted with an authenticated
+  credential (session or API key) are owner-bound: only the caller whose
+  identity owns the job can read or delete it — a mismatch returns 404
+  exactly like an unknown token. Anonymous/break-glass submissions remain
+  capability-token-only (the caller has no identity to bind).
+- `DELETE /v1/jobs/{token}` — the capability-holding caller rescinds the
+  job. If the job is still waiting, it is cancelled through the same
+  mechanism as the admin dashboard cancel: `200` with
+  `{"cancelled": true, "job_id": token}`, the record stays (so the caller can
+  poll and see the 410 envelope the collector stores). If the job is
+  already running or resolved, the record is simply removed: `200` with
+  `{"deleted": true, "job_id": token}` (the underlying work is not
+  interrupted). `404` for unknown/expired/foreign tokens. Waiting jobs
+  submitted via the async path are marked `async` in the dashboard's
+  waiting-jobs table.
+
+The store is in-memory, bounded (`PADDOCK_ASYNC_JOBS_MAX`), TTL'd
+(`PADDOCK_ASYNC_JOBS_TTL_SECS`), and crash-losing (restart → 404) — the same
+contract as sessions and the metrics state. Retrieval is unguessable (128-bit
+capability token) but is **trusted-network-only**: the token authenticates
+nothing, so the dashboard, the inference path, and the jobs endpoints share
+the same network-trust boundary. Concurrency, queueing, deadlines, dashboard
+cancellation and per-user attribution are inherited unchanged from the sync
+path — an async job is an ordinary queued job plus a background collector.
 
 ## Observability
 
@@ -259,10 +310,44 @@ The dashboard is an internal ops surface. There are two ways in:
 When neither is configured (the default), the dashboard is unauthenticated —
 do not expose the port to untrusted networks in that case. OIDC sessions are
 in-memory and die on restart; that is deliberate for a single-node ops tool.
-The role is logged on successful login (`subject`, `email`, `role`) but is not
-yet enforced per-route — the dashboard currently grants any authenticated
-user the same access; per-role authorization is tracked in
-`docs/user-model-plan.md`. The dashboard routes get no permissive CORS, so
+
+**API keys** (`PADDOCK_KEYS_MASTER_KEY` set): per-user bearer credentials
+for the inference path. Any authenticated user (OIDC or local mode) mints
+their own keys via the dashboard (own-keys card) or `POST /dashboard/api/keys`;
+the plaintext token
+(`paddock_<id>_<secret>`) is shown exactly once. Keys are attributed per
+user on the inference path (same per-user dashboard view as sessions).
+At rest, only an HMAC-SHA256 of the secret (keyed by the master key) plus a
+random salt is stored, inside an AES-256-GCM-encrypted file (mode `0600`)
+written atomically — the file never contains the token or anything readable
+without the master key. Revoking is immediate; restarting no longer affects
+valid keys (they persist). When the master key is unset (or
+`PADDOCK_KEYS_DEV_MODE=1`), keys fall back to in-memory mode: issued and
+held in memory only, nothing persisted, and every key is invalidated on
+restart — startup logs a loud warning, the dashboard shows a warning in the
+keys card, and the mode is surfaced via `in_memory: true` on the keys list.
+`PADDOCK_KEYS_FILE` overrides the default file path
+(`/var/lib/paddock/api_keys.json`). The shared break-glass token never
+mints or owns keys.
+
+**Local mode** (`PADDOCK_USERS_FILE` set, OIDC not configured): a file of
+argon2id-hashed users is the identity source. The dashboard is seeded by a
+one-time setup page (`/dashboard/setup` — creates the first admin, then
+disables itself) and managed in the app (`/dashboard/api/users*`, admin-only,
+with an in-app Users section). Passwords are never stored or logged in
+plaintext; the file is mode `0600`. Roles (`viewer`/`operator`/`admin`) are
+enforced per-route (`viewer` read-only, `operator`+ mutations, admin-only
+user management) and are never promoted below the last admin. Both the
+dashboard and the inference path work for local users. When `PADDOCK_USERS_FILE`
+is set alongside OIDC, local mode is disabled loudly: startup logs a warning,
+the file is never read or served, and users are managed in the provider.
+
+The role is enforced per-route by an explicit default-deny table in the
+dashboard middleware (`src/auth.rs`): `viewer` read-only routes, `operator`
+mutations on jobs, admin-only user management and per-user usage. Unknown
+dashboard paths require Admin (default-deny); any `/dashboard/*` path never
+leaks to the inference proxy. The role is logged on successful login
+(`subject`, `email`, `role`). The dashboard routes get no permissive CORS, so
 browsers cannot read them cross-origin; the rest of the proxy keeps
 permissive CORS. `/metrics` and `/ready` remain unauthenticated either way —
 treat the port as internal.

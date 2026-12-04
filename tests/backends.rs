@@ -104,6 +104,12 @@ fn test_config(ollama_addr: SocketAddr) -> Config {
         upstream_timeout: Duration::from_secs(30),
         dashboard_token: None,
         oidc: None,
+        users_file: None,
+        api_keys: paddock::config::ApiKeysConfig { file: std::path::PathBuf::from("/var/lib/paddock/api_keys.json"), master_key: None, dev_mode: false },
+        async_jobs_ttl: Duration::from_secs(600),
+        async_jobs_max: 512,
+        async_jobs_max_body_bytes: 16 * 1024 * 1024,
+        local_session_ttl_secs: 8 * 60 * 60,
     }
 }
 
@@ -149,7 +155,7 @@ async fn model_listed_for_vllm_is_routed_there() {
     let mut cfg = test_config(ollama_addr);
     cfg.vllm_url = Some(format!("http://{vllm_addr}"));
     cfg.vllm_models = vec!["qwen-32b".into()];
-    let app = build_router(Arc::new(AppState::new(cfg)));
+    let app = build_router(Arc::new(AppState::new(cfg).unwrap()));
 
     let (status, body) = send(app, openai_request("qwen-32b")).await;
 
@@ -172,7 +178,7 @@ async fn unlisted_model_falls_back_to_ollama() {
     let mut cfg = test_config(ollama_addr);
     cfg.vllm_url = Some(format!("http://{vllm_addr}"));
     cfg.vllm_models = vec!["qwen-32b".into()];
-    let app = build_router(Arc::new(AppState::new(cfg)));
+    let app = build_router(Arc::new(AppState::new(cfg).unwrap()));
 
     let (status, body) = send(app, openai_request("some-other-model")).await;
 
@@ -195,7 +201,7 @@ async fn native_path_on_vllm_is_rejected_with_400() {
     let mut cfg = test_config(ollama_addr);
     cfg.vllm_url = Some(format!("http://{vllm_addr}"));
     cfg.vllm_models = vec!["qwen-32b".into()];
-    let app = build_router(Arc::new(AppState::new(cfg)));
+    let app = build_router(Arc::new(AppState::new(cfg).unwrap()));
 
     let request = Request::builder()
         .method(Method::POST)
@@ -220,7 +226,7 @@ async fn native_path_on_ollama_still_works() {
     let mut cfg = test_config(ollama_addr);
     cfg.vllm_url = Some(format!("http://{vllm_addr}"));
     cfg.vllm_models = vec!["qwen-32b".into()];
-    let app = build_router(Arc::new(AppState::new(cfg)));
+    let app = build_router(Arc::new(AppState::new(cfg).unwrap()));
 
     let request = Request::builder()
         .method(Method::POST)
@@ -247,7 +253,7 @@ async fn same_model_on_one_backend_is_serialized() {
     let mut cfg = test_config(ollama_addr);
     cfg.vllm_url = Some(format!("http://{vllm_addr}"));
     cfg.vllm_models = vec!["qwen-32b".into()];
-    let app = build_router(Arc::new(AppState::new(cfg)));
+    let app = build_router(Arc::new(AppState::new(cfg).unwrap()));
 
     let start = std::time::Instant::now();
     let (a, b) = tokio::join!(
@@ -277,7 +283,7 @@ async fn models_on_different_backends_run_concurrently() {
     cfg.cpp_url = Some(format!("http://{cpp_addr}"));
     cfg.cpp_models = vec!["llama-70b".into()];
 
-    let app = build_router(Arc::new(AppState::new(cfg)));
+    let app = build_router(Arc::new(AppState::new(cfg).unwrap()));
 
     let start = std::time::Instant::now();
     let (a, b) = tokio::join!(
@@ -306,7 +312,7 @@ async fn readiness_reports_per_backend_reachability() {
     let mut cfg = test_config(ollama_addr);
     cfg.vllm_url = Some(format!("http://{vllm_addr}"));
     cfg.vllm_models = vec!["qwen-32b".into()];
-    let app = build_router(Arc::new(AppState::new(cfg)));
+    let app = build_router(Arc::new(AppState::new(cfg).unwrap()));
 
     let (status, body) = send(app, get_request("/ready")).await;
 
@@ -327,7 +333,7 @@ async fn metrics_labels_include_backend() {
     let mut cfg = test_config(ollama_addr);
     cfg.vllm_url = Some(format!("http://{vllm_addr}"));
     cfg.vllm_models = vec!["qwen-32b".into()];
-    let app = build_router(Arc::new(AppState::new(cfg)));
+    let app = build_router(Arc::new(AppState::new(cfg).unwrap()));
 
     let (status, _body) = send(app.clone(), openai_request("qwen-32b")).await;
     assert_eq!(status, StatusCode::OK);
@@ -352,7 +358,7 @@ async fn passthrough_stays_on_the_default_backend() {
     let mut cfg = test_config(ollama_addr);
     cfg.vllm_url = Some(format!("http://{vllm_addr}"));
     cfg.vllm_models = vec!["qwen-32b".into()];
-    let app = build_router(Arc::new(AppState::new(cfg)));
+    let app = build_router(Arc::new(AppState::new(cfg).unwrap()));
 
     let (status, body) = send(app, get_request("/api/tags")).await;
 
@@ -377,7 +383,7 @@ fn no_ollama_config(vllm_addr: SocketAddr) -> Config {
 async fn no_ollama_configured_still_routes_listed_models() {
     let vllm_addr = spawn_mock().await;
     let cfg = no_ollama_config(vllm_addr);
-    let app = build_router(Arc::new(AppState::new(cfg)));
+    let app = build_router(Arc::new(AppState::new(cfg).unwrap()));
 
     let (status, body) = send(app, openai_request("qwen-32b")).await;
 
@@ -389,7 +395,7 @@ async fn no_ollama_configured_still_routes_listed_models() {
 async fn no_ollama_configured_unlisted_model_is_400_with_clear_error() {
     let vllm_addr = spawn_mock().await;
     let cfg = no_ollama_config(vllm_addr);
-    let app = build_router(Arc::new(AppState::new(cfg)));
+    let app = build_router(Arc::new(AppState::new(cfg).unwrap()));
 
     let (status, body) = send(app, openai_request("unlisted-model")).await;
 
@@ -403,7 +409,7 @@ async fn no_ollama_configured_unlisted_model_is_400_with_clear_error() {
 async fn no_ollama_configured_passthrough_is_503() {
     let vllm_addr = spawn_mock().await;
     let cfg = no_ollama_config(vllm_addr);
-    let app = build_router(Arc::new(AppState::new(cfg)));
+    let app = build_router(Arc::new(AppState::new(cfg).unwrap()));
 
     let (status, body) = send(app, get_request("/api/tags")).await;
 
@@ -418,7 +424,7 @@ async fn no_ollama_configured_passthrough_is_503() {
 async fn no_ollama_configured_ready_when_a_backend_is_reachable() {
     let vllm_addr = spawn_mock().await;
     let cfg = no_ollama_config(vllm_addr);
-    let app = build_router(Arc::new(AppState::new(cfg)));
+    let app = build_router(Arc::new(AppState::new(cfg).unwrap()));
 
     let (status, body) = send(app, get_request("/ready")).await;
 
@@ -437,7 +443,7 @@ async fn no_ollama_configured_ready_503_when_nothing_is_reachable() {
     drop(listener);
 
     let cfg = no_ollama_config(dead_addr);
-    let app = build_router(Arc::new(AppState::new(cfg)));
+    let app = build_router(Arc::new(AppState::new(cfg).unwrap()));
 
     let (status, body) = send(app, get_request("/ready")).await;
 
@@ -450,7 +456,7 @@ async fn no_ollama_configured_ready_503_when_nothing_is_reachable() {
 async fn no_ollama_configured_root_page_shows_named_backends_only() {
     let vllm_addr = spawn_mock().await;
     let cfg = no_ollama_config(vllm_addr);
-    let app = build_router(Arc::new(AppState::new(cfg)));
+    let app = build_router(Arc::new(AppState::new(cfg).unwrap()));
 
     let (status, body) = send(app, get_request("/")).await;
 

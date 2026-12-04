@@ -68,6 +68,12 @@ fn test_config(addr: SocketAddr, global: usize, model: usize, max_queue: usize) 
         upstream_timeout: Duration::from_secs(30),
         dashboard_token: None,
         oidc: None,
+        users_file: None,
+        api_keys: paddock::config::ApiKeysConfig { file: std::path::PathBuf::from("/var/lib/paddock/api_keys.json"), master_key: None, dev_mode: false },
+        async_jobs_ttl: Duration::from_secs(600),
+        async_jobs_max: 512,
+        async_jobs_max_body_bytes: 16 * 1024 * 1024,
+        local_session_ttl_secs: 8 * 60 * 60,
     }
 }
 
@@ -102,7 +108,7 @@ async fn concurrent_requests_for_one_model_are_serialized() {
     let peak = Arc::new(AtomicIsize::new(0));
     let addr = spawn_mock(inflight.clone(), peak.clone(), Duration::from_millis(80)).await;
 
-    let state = Arc::new(AppState::new(test_config(addr, 2, 1, 16)));
+    let state = Arc::new(AppState::new(test_config(addr, 2, 1, 16)).unwrap());
     let app = build_router(state);
     let payload = json!({ "model": "test", "messages": [], "stream": false }).to_string();
 
@@ -131,7 +137,7 @@ async fn queue_full_rejects_with_503() {
 
     // One global slot, one model slot, a queue that fits exactly one
     // waiting request.
-    let state = Arc::new(AppState::new(test_config(addr, 1, 1, 1)));
+    let state = Arc::new(AppState::new(test_config(addr, 1, 1, 1)).unwrap());
     let app = build_router(state);
     let payload = json!({ "model": "test", "messages": [], "stream": false }).to_string();
 
@@ -181,7 +187,7 @@ async fn queued_request_exceeding_wait_deadline_is_rejected() {
 
     let mut config = test_config(addr, 1, 1, 4);
     config.wait_timeout = Duration::from_millis(100);
-    let state = Arc::new(AppState::new(config));
+    let state = Arc::new(AppState::new(config).unwrap());
     let app = build_router(state);
     let payload = json!({ "model": "test", "messages": [], "stream": false }).to_string();
 
@@ -203,7 +209,7 @@ async fn client_disconnect_while_waiting_in_queue_does_not_forward_upstream() {
     let peak = Arc::new(AtomicIsize::new(0));
     let addr = spawn_mock(inflight.clone(), peak.clone(), Duration::from_millis(300)).await;
 
-    let state = Arc::new(AppState::new(test_config(addr, 1, 1, 4)));
+    let state = Arc::new(AppState::new(test_config(addr, 1, 1, 4)).unwrap());
     let app = build_router(state.clone());
     let payload = json!({ "model": "test", "messages": [], "stream": false }).to_string();
 

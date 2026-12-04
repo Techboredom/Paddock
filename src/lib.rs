@@ -39,7 +39,10 @@
 //! `PADDOCK_OIDC_REDIRECT_URI`. Users authenticate through the provider;
 //! the shared token remains as a break-glass admin fallback that always works.
 
+pub mod api_keys;
+pub mod async_jobs;
 pub mod auth;
+pub mod users;
 pub mod config;
 pub mod dashboard;
 pub mod oidc;
@@ -51,7 +54,7 @@ use std::sync::Arc;
 
 use axum::http::Method;
 use axum::middleware;
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, patch, post};
 use axum::Router;
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::limit::RequestBodyLimitLayer;
@@ -85,6 +88,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/chat/completions", post(proxy::queued_inference))
         .route("/v1/completions", post(proxy::queued_inference))
         .route("/v1/embeddings", post(proxy::queued_inference))
+        .route("/v1/jobs", post(async_jobs::submit_job))
+        .route("/v1/jobs/{token}", get(async_jobs::get_job).delete(async_jobs::delete_job))
         .fallback(proxy::passthrough)
         .layer(cors);
 
@@ -104,14 +109,42 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/dashboard/api/jobs", get(dashboard::jobs))
         .route("/dashboard/api/jobs/{id}", delete(dashboard::cancel_job))
         .route("/dashboard/api/usage", get(dashboard::usage))
-        .layer(middleware::from_fn_with_state(
-            Arc::clone(&state),
-            auth::require_dashboard_auth,
-        ));
+        .route(
+            "/dashboard/api/usage/users",
+            get(dashboard::users_usage),
+        )
+        .route(
+            "/dashboard/api/users",
+            get(dashboard::users_list).post(dashboard::users_create),
+        )
+        .route(
+            "/dashboard/api/users/{id}",
+            patch(dashboard::users_update).delete(dashboard::users_remove),
+        )
+        .route(
+            "/dashboard/api/keys",
+            get(dashboard::keys_list).post(dashboard::keys_create),
+        )
+        .route(
+            "/dashboard/api/keys/{id}",
+            delete(dashboard::keys_revoke),
+        )
+        .route(
+            "/dashboard/setup",
+            get(auth::setup_page).post(auth::setup_submit),
+        );
 
+    // The auth middleware lives at the top level so it runs for every
+    // /dashboard/* path (including unmatched ones) — the role table is
+    // default-deny, so an unknown dashboard route is never proxied to
+    // Ollama by accident.
     Router::new()
         .merge(base)
         .merge(dashboard)
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            auth::require_dashboard_auth,
+        ))
         .layer(RequestBodyLimitLayer::new(64 * 1024 * 1024))
         .layer(TraceLayer::new_for_http())
         .with_state(state)

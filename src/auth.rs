@@ -35,15 +35,47 @@ pub(crate) const COOKIE_NAME: &str = "paddock_dashboard_token";
 const TOKEN_COOKIE_MAX_AGE: u64 = 8 * 60 * 60;
 /// The public token login page.
 pub(crate) const LOGIN_PATH: &str = "/dashboard/login";
-/// The public OIDC flow paths.
-const OIDC_PATHS: [&str; 3] = [
+/// The public one-time setup page (local mode only, bootstrap).
+pub(crate) const SETUP_PATH: &str = "/dashboard/setup";
+
+/// The cookie used for server-minted sessions. Shared between OIDC and local password logins.
+use crate::oidc::SESSION_COOKIE;
+/// Public paths: the login page, the setup page and the OIDC flow paths.
+/// These are what the auth middleware lets through unauthenticated.
+pub(crate) const PUBLIC_PATHS: [&str; 5] = [
+    LOGIN_PATH,
+    SETUP_PATH,
     "/dashboard/auth/login",
     "/dashboard/auth/callback",
     "/dashboard/auth/logout",
 ];
 
-/// Dashboard authorization role.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Mints a session for a local-mode user and returns its opaque id.
+/// The caller sets the cookie.
+pub(crate) fn mint_session(
+    state: &AppState,
+    subject: &str,
+    email: Option<&str>,
+    role: &str,
+) -> String {
+    let session = crate::oidc::Session {
+        subject: subject.to_string(),
+        email: email.map(|s| s.to_string()),
+        name: None,
+        role: role.to_string(),
+        expires_at: std::time::Instant::now() + std::time::Duration::from_secs(state.local_session_ttl_secs),
+        via: crate::oidc::SessionVia::LocalPassword,
+    };
+    state.sessions.mint(session)
+}
+
+/// A small 404 response.
+fn not_found() -> Response {
+    (StatusCode::NOT_FOUND, "not found").into_response()
+}
+
+/// Dashboard authorization role. Ordering is privilege: Viewer < Operator < Admin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Role {
     Viewer,
     Operator,
@@ -62,6 +94,56 @@ impl Role {
     pub(crate) fn can_mutate(self) -> bool {
         matches!(self, Self::Operator | Self::Admin)
     }
+
+    fn name(self) -> &'static str {
+        match self {
+            Role::Viewer => "viewer",
+            Role::Operator => "operator",
+            Role::Admin => "admin",
+        }
+    }
+}
+
+/// The role a dashboard route requires, by path and method. Anything not
+/// listed here is Admin (default-deny); an unmatched route is not a 404
+/// bug, it is an unresolvable capability.
+///
+/// Public paths (login, setup, OIDC callback) never reach this table — the
+/// middleware lets them through first. The users/keys rows are enforced
+/// here as well as in the handlers (belt and suspenders).
+fn required_role(path: &str, method: &Method) -> Role {
+    // HTML shell — any authenticated user.
+    if path == "/dashboard" {
+        return Role::Viewer;
+    }
+    // Read-only scalars — viewer+.
+    if path == "/dashboard/api/queues"
+        || path == "/dashboard/api/jobs"
+        || path == "/dashboard/api/usage"
+    {
+        return Role::Viewer;
+    }
+    // Admin-only read.
+    if path == "/dashboard/api/usage/users" {
+        return Role::Admin;
+    }
+    // Users API — admin-only in every mode (local management; OIDC read-only sessions).
+    if path == "/dashboard/api/users" || path.starts_with("/dashboard/api/users/") {
+        return Role::Admin;
+    }
+    // API keys — any authenticated session; ownership enforced in the handler.
+    if path == "/dashboard/api/keys" || path.starts_with("/dashboard/api/keys/") {
+        return Role::Viewer;
+    }
+    // Job cancellation — operator+.
+    if path.starts_with("/dashboard/api/jobs/") {
+        return if matches!(*method, Method::DELETE) {
+            Role::Operator
+        } else {
+            Role::Viewer
+        };
+    }
+    Role::Admin
 }
 
 /// Constant-time string comparison that does not short-circuit on length
@@ -110,7 +192,7 @@ fn read_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
     None
 }
 
-fn bearer_token(headers: &HeaderMap) -> Option<String> {
+pub(crate) fn bearer_token(headers: &HeaderMap) -> Option<String> {
     let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
     let rest = value.trim().strip_prefix("Bearer ")?;
     let rest = rest.trim();
@@ -123,8 +205,12 @@ fn bearer_token(headers: &HeaderMap) -> Option<String> {
 
 /// Resolves the caller's authenticated [`Role`], if any:
 /// - Shared token (break-glass): grants [`Role::Admin`].
-/// - Valid OIDC session: grants the session's mapped [`Role`].
-/// - Neither configured: grants [`Role::Admin`] (unauthenticated mode).
+/// - Valid session (OIDC or local password): grants the session's mapped
+///   [`Role`].
+/// - Neither configured (no OIDC, no local store, no token): grants
+///   [`Role::Admin`] (unauthenticated mode).
+/// - Local mode with no valid session: `None` (the dashboard is locked
+///   down; the setup page is the bootstrap).
 pub(crate) fn authenticated_role(state: &AppState, headers: &HeaderMap) -> Option<Role> {
     if let Some(expected) = state.dashboard_token.as_ref() {
         let via_cookie = read_cookie(headers, COOKIE_NAME)
@@ -137,15 +223,44 @@ pub(crate) fn authenticated_role(state: &AppState, headers: &HeaderMap) -> Optio
             return Some(Role::Admin);
         }
     }
-    if state.oidc_runtime.is_some() {
-        if let Some((_, session)) = crate::oidc::session_for_request(state, headers) {
-            return Some(Role::from_str(&session.role));
-        }
+    if let Some((_, session)) = crate::oidc::session_for_request(state, headers) {
+        return Some(Role::from_str(&session.role));
+    }
+    // Local mode (a users store is configured): empty store or valid
+    // session? Anything else is rejected — the setup page is the bootstrap.
+    if state.users.is_some() {
+        return None;
     }
     if state.dashboard_token.is_none() && state.oidc_runtime.is_none() {
         return Some(Role::Admin);
     }
     None
+}
+
+/// True when the request bears the break-glass shared token (cookie or
+/// bearer). A shared credential is not an identity — callers use this only
+/// to label the request, never to attribute it to a person.
+pub(crate) fn break_glass_presented(state: &AppState, headers: &HeaderMap) -> bool {
+    let Some(expected) = state.dashboard_token.as_ref() else {
+        return false;
+    };
+    let via_cookie = read_cookie(headers, COOKIE_NAME)
+        .as_deref()
+        .is_some_and(|cookie| constant_time_eq(cookie, expected));
+    let via_header = bearer_token(headers)
+        .as_deref()
+        .is_some_and(|token| constant_time_eq(token, expected));
+    via_cookie || via_header
+}
+
+/// True when OIDC is configured (and therefore local mode is disabled).
+pub(crate) fn oidc_mode(state: &AppState) -> bool {
+    state.oidc_runtime.is_some()
+}
+
+/// True when the local users file is active (local mode).
+pub(crate) fn local_mode(state: &AppState) -> bool {
+    state.users.is_some() && !oidc_mode(state)
 }
 
 /// Middleware guarding `/dashboard/*` (except the public login/auth paths).
@@ -155,16 +270,27 @@ pub async fn require_dashboard_auth(
     next: Next,
 ) -> Response {
     let path = request.uri().path().to_string();
-    if path == LOGIN_PATH || OIDC_PATHS.contains(&path.as_str()) {
+    // Only dashboard paths are gated by the RBAC table — inference and
+    // read-only endpoints pass through untouched.
+    if !path.starts_with("/dashboard") {
+        return next.run(request).await;
+    }
+    if PUBLIC_PATHS.contains(&path.as_str()) {
         return next.run(request).await;
     }
     if let Some(role) = authenticated_role(&state, request.headers()) {
-        let is_mutating = !matches!(*request.method(), Method::GET | Method::HEAD);
-        if is_mutating && !role.can_mutate() {
+        let required = required_role(&path, request.method());
+        if role < required {
+            tracing::warn!(
+                path = %path,
+                required = required.name(),
+                actual = role.name(),
+                "dashboard role rejected"
+            );
             return (
                 StatusCode::FORBIDDEN,
                 Json(
-                    json!({ "error": "insufficient permissions: operator or admin role required" }),
+                    json!({ "error": format!("insufficient permissions: {} role required", required.name()) }),
                 ),
             )
                 .into_response();
@@ -178,9 +304,12 @@ pub async fn require_dashboard_auth(
         )
             .into_response();
     }
-    // Browser traffic: send the user to the login page.
+    // Browser traffic: send the user to the right page.
     let location = if state.oidc_runtime.is_some() {
         "/dashboard/auth/login"
+    } else if local_mode(&state) && state.users.as_ref().is_some_and(|u| u.is_empty()) {
+        // Local mode, fresh file: bootstrap via the one-time setup page.
+        SETUP_PATH
     } else {
         LOGIN_PATH
     };
@@ -199,16 +328,42 @@ fn redirect(location: &'static str) -> Response {
         .expect("redirect response")
 }
 
+/// The login form accepts either the legacy shared token (break-glass) or a
+/// local-password login. Mode decides which is honored.
 #[derive(Deserialize)]
 pub struct LoginForm {
-    token: String,
+    pub token: Option<String>,
+    pub username: Option<String>,
+    pub password: Option<String>,
 }
 
-/// The login page: a small form for the shared dashboard token. Public by
-/// design (the token check happens on submit).
+/// The login page: a small form. Public by design (the check happens on
+/// submit). In local mode it renders the password form; in OIDC mode the
+/// caller is redirected to the OIDC flow; otherwise — if a break-glass
+/// token is configured — it renders the token form.
 pub async fn login_page(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if state.dashboard_token.is_none() || authenticated_role(&state, &headers).is_some() {
-        // Nothing to log in to (or already signed in) — straight to the dashboard.
+    if authenticated_role(&state, &headers).is_some() {
+        // Already signed in — straight to the dashboard.
+        return redirect("/dashboard");
+    }
+    if state.oidc_runtime.is_some() {
+        return redirect("/dashboard/auth/login");
+    }
+    if local_mode(&state) {
+        if let Some(users) = state.users.as_ref() {
+            if users.is_empty() {
+                // Bootstrap: no users yet — the setup page owns this moment.
+                return redirect(SETUP_PATH);
+            }
+        }
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+            .body(Body::from(local_login_html(None)))
+            .expect("login page response");
+    }
+    if state.dashboard_token.is_none() {
+        // Nothing to log in to (unauthenticated deployment).
         return redirect("/dashboard");
     }
     Response::builder()
@@ -218,17 +373,132 @@ pub async fn login_page(State(state): State<Arc<AppState>>, headers: HeaderMap) 
         .expect("login page response")
 }
 
-/// Validates the submitted token and sets the cookie on success.
+/// The one-time setup page: creates the first admin user from a fresh local
+/// store. Public, idempotent-as-a-404: once any user exists, the page is
+/// disabled. In OIDC mode or on a non-empty file it returns 404.
+pub async fn setup_page(State(state): State<Arc<AppState>>) -> Response {
+    if !local_mode(&state) {
+        return not_found();
+    }
+    let Some(users) = state.users.as_ref() else {
+        return not_found();
+    };
+    if !users.is_empty() {
+        return not_found();
+    }
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .body(Body::from(setup_html(None)))
+        .expect("setup page response")
+}
+
+/// Creates the first admin user. Public (bootstrap) exactly like the token
+/// login page; the check happens on submit, in `create`.
+pub async fn setup_submit(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    axum::Form(form): axum::Form<LoginForm>,
+) -> Response {
+    if !local_mode(&state) {
+        return not_found();
+    }
+    let Some(users) = state.users.as_ref() else {
+        return not_found();
+    };
+    if !users.is_empty() {
+        return not_found();
+    }
+    let id = form.username.unwrap_or_default().trim().to_string();
+    let password = form.password.unwrap_or_default();
+    let result = users.create(&id, "admin", &password, &id);
+    match result {
+        Ok(record) => {
+            tracing::info!(user_id = %record.id, role = %record.role, "first admin created via setup page");
+            let secure_attr = if should_use_secure_cookie(&state, &headers) {
+                "; Secure"
+            } else {
+                ""
+            };
+            let session_id = mint_session(&state, &record.id, None, &record.role);
+            let cookie = format!(
+                "{SESSION_COOKIE}={session_id}; Path=/; HttpOnly; SameSite=Lax; Max-Age={ttl}{secure_attr}",
+                ttl = state.local_session_ttl_secs
+            );
+            Response::builder()
+                .status(StatusCode::SEE_OTHER)
+                .header(header::LOCATION, "/dashboard")
+                .header(header::SET_COOKIE, cookie)
+                .body(Body::empty())
+                .expect("setup success redirect")
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            tracing::warn!(error = %msg, "setup page failed");
+            Response::builder()
+                .status(StatusCode::BAD_REQUEST)
+                .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+                .body(Body::from(setup_html(Some(&msg))))
+                .expect("setup failure response")
+        }
+    }
+}
+
+/// Validates the submitted credential and sets the cookie on success.
 pub async fn login_submit(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     axum::Form(form): axum::Form<LoginForm>,
 ) -> Response {
+    // Local-password login (local mode).
+    if local_mode(&state) {
+        let Some(users) = state.users.as_ref() else {
+            return redirect("/dashboard");
+        };
+        let username = form.username.unwrap_or_default();
+        let password = form.password.unwrap_or_default();
+        if !username.trim().is_empty() && !password.is_empty() {
+            if let Some(record) = users.verify_and_get(&username, &password) {
+                tracing::info!(user_id = %record.id, role = %record.role, "local login");
+                let secure_attr = if should_use_secure_cookie(&state, &headers) {
+                    "; Secure"
+                } else {
+                    ""
+                };
+                let session_id = mint_session(&state, &record.id, None, &record.role);
+                let cookie = format!(
+                    "{SESSION_COOKIE}={session_id}; Path=/; HttpOnly; SameSite=Lax; Max-Age={ttl}{secure_attr}",
+                    ttl = state.local_session_ttl_secs
+                );
+                return Response::builder()
+                    .status(StatusCode::SEE_OTHER)
+                    .header(header::LOCATION, "/dashboard")
+                    .header(header::SET_COOKIE, cookie)
+                    .body(Body::empty())
+                    .expect("login success response");
+            }
+        }
+        return Response::builder()
+            .status(StatusCode::UNAUTHORIZED)
+            .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+            .body(Body::from(local_login_html(Some("Incorrect username or password."))))
+            .expect("login failure response");
+    }
+    // Legacy shared-token path (break-glass) — unchanged behavior.
     let Some(expected) = state.dashboard_token.as_ref() else {
         // No token configured — nothing to check; straight to the dashboard.
         return redirect("/dashboard");
     };
-    if constant_time_eq(&form.token, expected) {
+    let Some(token) = form.token else {
+        return Response::builder()
+            .status(StatusCode::UNAUTHORIZED)
+            .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+            .body(Body::from(login_html(Some(
+                "That token is not recognised.",
+            ))))
+            .expect("login failure response");
+    };
+    if constant_time_eq(&token, expected) {
         let secure_attr = if should_use_secure_cookie(&state, &headers) {
             "; Secure"
         } else {
@@ -293,6 +563,104 @@ fn login_html(error: Option<&'static str>) -> String {
     <label for="token">Token</label>
     <input id="token" name="token" type="password" autocomplete="current-password" required autofocus>
     <button type="submit">Sign in</button>
+  </form>
+</main>
+</body>
+</html>"##
+    )
+}
+
+/// Local-password login page (local mode).
+fn local_login_html(error: Option<&str>) -> String {
+    let error_html = match error {
+        Some(message) => format!(
+            r#"<div class="error-banner">{}</div>"#,
+            escape_html(message)
+        ),
+        None => String::new(),
+    };
+    format!(
+        r##"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Paddock sign in</title>
+<style>
+  :root {{ color-scheme: dark; }}
+  * {{ box-sizing: border-box; }}
+  body {{ margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0d1117; color: #e6edf3; display: flex; min-height: 100vh; align-items: center; justify-content: center; padding: 24px; }}
+  main {{ width: 100%; max-width: 420px; background: #161b22; border: 1px solid #21262d; border-radius: 16px; padding: 32px; }}
+  h1 {{ font-size: 22px; margin: 0 0 4px; }}
+  p {{ color: #8b949e; margin: 0 0 24px; font-size: 14px; }}
+  label {{ display: block; font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: #8b949e; margin-bottom: 6px; }}
+  input[type=password], input[type=text] {{ width: 100%; background: #0d1117; border: 1px solid #30363d; border-radius: 8px; color: #e6edf3; padding: 12px; font-size: 15px; font-family: inherit; outline: none; margin-bottom: 16px; }}
+  input:focus {{ border-color: #1f6feb; }}
+  button {{ width: 100%; background: #238636; color: #fff; border: none; border-radius: 8px; padding: 12px; font-size: 15px; font-weight: 600; cursor: pointer; }}
+  button:hover {{ background: #2ea043; }}
+  .error-banner {{ background: #2d1c1c; border: 1px solid #da3633; color: #ffa198; border-radius: 8px; padding: 10px 14px; margin-bottom: 16px; font-size: 13px; }}
+</style>
+</head>
+<body>
+<main>
+  <h1>Paddock</h1>
+  <p>Sign in with your username and password.</p>
+  {error_html}
+  <form method="post" action="/dashboard/login">
+    <label for="username">Username</label>
+    <input id="username" name="username" type="text" autocomplete="username" required autofocus>
+    <label for="password">Password</label>
+    <input id="password" name="password" type="password" autocomplete="current-password" required>
+    <button type="submit">Sign in</button>
+  </form>
+</main>
+</body>
+</html>"##
+    )
+}
+
+/// The one-time setup page (local mode, first admin).
+fn setup_html(error: Option<&str>) -> String {
+    let error_html = match error {
+        Some(message) => format!(
+            r#"<div class="error-banner">{}</div>"#,
+            escape_html(message)
+        ),
+        None => String::new(),
+    };
+    format!(
+        r##"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Paddock setup</title>
+<style>
+  :root {{ color-scheme: dark; }}
+  * {{ box-sizing: border-box; }}
+  body {{ margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0d1117; color: #e6edf3; display: flex; min-height: 100vh; align-items: center; justify-content: center; padding: 24px; }}
+  main {{ width: 100%; max-width: 420px; background: #161b22; border: 1px solid #21262d; border-radius: 16px; padding: 32px; }}
+  h1 {{ font-size: 22px; margin: 0 0 4px; }}
+  p {{ color: #8b949e; margin: 0 0 24px; font-size: 14px; }}
+  label {{ display: block; font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: #8b949e; margin-bottom: 6px; }}
+  input[type=password], input[type=text] {{ width: 100%; background: #0d1117; border: 1px solid #30363d; border-radius: 8px; color: #e6edf3; padding: 12px; font-size: 15px; font-family: inherit; outline: none; margin-bottom: 16px; }}
+  input:focus {{ border-color: #1f6feb; }}
+  button {{ width: 100%; background: #238636; color: #fff; border: none; border-radius: 8px; padding: 12px; font-size: 15px; font-weight: 600; cursor: pointer; }}
+  button:hover {{ background: #2ea043; }}
+  .error-banner {{ background: #2d1c1c; border: 1px solid #da3633; color: #ffa198; border-radius: 8px; padding: 10px 14px; margin-bottom: 16px; font-size: 13px; }}
+</style>
+</head>
+<body>
+<main>
+  <h1>Paddock setup</h1>
+  <p>Create the first admin user. This page is disabled once a user exists.</p>
+  {error_html}
+  <form method="post" action="/dashboard/setup">
+    <label for="username">Admin username</label>
+    <input id="username" name="username" type="text" required autofocus>
+    <label for="password">Password (at least 12 characters)</label>
+    <input id="password" name="password" type="password" required autocomplete="new-password">
+    <button type="submit">Create admin</button>
   </form>
 </main>
 </body>

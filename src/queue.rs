@@ -12,7 +12,7 @@ use futures_core::stream::Stream;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
 use crate::config::Backend;
-use crate::state::{AppState, Metrics};
+use crate::state::{CallerEvent, CallerIdentity, AppState, Metrics};
 
 /// How many recent wait times are kept per queue for dashboard stats.
 const MAX_RECENT_WAITS: usize = 100;
@@ -164,6 +164,8 @@ pub struct Job {
     /// When the request was accepted into the queue.
     pub enqueued_at: Instant,
     pub(crate) respond: SharedResponse,
+    /// Caller identity carried end-to-end (attribution).
+    pub user: CallerIdentity,
 }
 
 /// Snapshot of a queue's stats: live counters plus recent wait-time
@@ -457,6 +459,9 @@ pub fn spawn_dispatcher(state: Arc<AppState>, queue: Arc<ModelQueue>) {
                 tracing::debug!(id = job.id, "job cancelled while waiting for slots");
                 continue;
             };
+            // Commit point: the job is now in flight — mark the async
+            // registry (no-op for sync jobs).
+            state.async_jobs.mark_running_by_internal_id(job.id);
 
             queue.active.fetch_add(1, Ordering::SeqCst);
             queue.dispatching.fetch_sub(1, Ordering::SeqCst);
@@ -487,6 +492,7 @@ fn reject_wait_timeout(state: &AppState, job: Job) {
         .metrics
         .queue_timeouts_total
         .fetch_add(1, Ordering::Relaxed);
+    state.metrics.attribute(&job.user, CallerEvent::TimedOut);
     tracing::warn!(
         model = %job.model,
         waited_ms = (Instant::now() - job.enqueued_at).as_millis(),
@@ -530,6 +536,7 @@ async fn forward(
                     ("x-paddock-model".to_string(), job.model.clone()),
                 ],
                 (Some(global), Some(model)),
+                &job.user,
             );
             job.respond.complete(response);
         }
@@ -540,6 +547,7 @@ async fn forward(
                 .metrics
                 .upstream_errors_total
                 .fetch_add(1, Ordering::Relaxed);
+            state.metrics.attribute(&job.user, CallerEvent::UpstreamError);
             state.metrics.active.fetch_sub(1, Ordering::SeqCst);
             queue.active.fetch_sub(1, Ordering::SeqCst);
             tracing::warn!(
@@ -564,6 +572,8 @@ pub(crate) struct StreamingBody<S> {
     inner: Option<S>,
     metrics: Arc<Metrics>,
     queue: Option<Arc<ModelQueue>>,
+    /// Caller identity for per-user token attribution.
+    user: CallerIdentity,
     /// Bounded tail of the stream, used to recover token usage at the end.
     tail: Vec<u8>,
     /// The permits are held for the full lifetime of the stream.
@@ -579,11 +589,13 @@ impl<S> StreamingBody<S> {
         metrics: Arc<Metrics>,
         queue: Option<Arc<ModelQueue>>,
         permits: (Option<OwnedSemaphorePermit>, Option<OwnedSemaphorePermit>),
+        user: CallerIdentity,
     ) -> Self {
         Self {
             inner: Some(inner),
             metrics,
             queue,
+            user,
             tail: Vec::new(),
             _permits: permits,
         }
@@ -625,8 +637,13 @@ impl<S> Drop for StreamingBody<S> {
         // responses have no queue and no usage.
         if let Some(queue) = self.queue.as_ref() {
             if let Some((prompt, completion)) = parse_token_usage(&self.tail) {
-                self.metrics
-                    .record_tokens(&queue.backend, &queue.name, prompt, completion);
+                self.metrics.record_tokens(
+                    &queue.backend,
+                    &queue.name,
+                    prompt,
+                    completion,
+                    &self.user,
+                );
             }
         }
         if let Some(queue) = self.queue.take() {
@@ -723,6 +740,7 @@ mod tests {
             deadline: Instant::now() + Duration::from_secs(30),
             enqueued_at: Instant::now(),
             respond: SharedResponse::new(),
+            user: CallerIdentity::anonymous(),
         }
     }
 

@@ -1,6 +1,9 @@
 # Per-user tracking — design notes
 
-Status: **proposal / planning**. This plan covers **Scope B** from the 2026-11-29
+Status: **implemented (2026-11-29)**. **Decision (2026-11-29):** the OIDC session cookie is extended to `Path=/`
+so dashboard users are attributed on the inference path; both auth paths
+(OIDC and local password) resolve for attribution — subject = OIDC subject
+or local username. See `docs/plans/per-user-tracking-plan.md`. This plan covers **Scope B** from the 2026-11-29
 scoping conversation: per-user inference/usage attribution on the proxy path,
 surfaced in the dashboard. Scope A (who is signed in; who cancelled what) is a
 cheap subset that rides on the same identity plumbing.

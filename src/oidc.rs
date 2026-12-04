@@ -72,18 +72,28 @@ struct PaddockClaims {
 }
 impl AdditionalClaims for PaddockClaims {}
 
+/// How the session was minted. Both paths share one in-memory store; the
+/// flag exists for audit logging (who/by-whom), not for gating.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SessionVia {
+    /// OIDC authorization-code flow.
+    Oidc,
+    /// Local password login (local mode).
+    LocalPassword,
+}
+
 /// A single in-memory session (browser cookie).
 #[derive(Clone, Debug)]
 pub(crate) struct Session {
-    #[allow(dead_code)]
     pub subject: String,
-    #[allow(dead_code)]
+    #[allow(dead_code)] // exposed for audit logging once per-user tracking lands
     pub email: Option<String>,
-    #[allow(dead_code)]
+    #[allow(dead_code)] // not surfaced yet
     pub name: Option<String>,
     /// `admin`, `operator` or `viewer`.
     pub role: String,
     pub expires_at: Instant,
+    pub via: SessionVia,
 }
 
 /// In-memory session store. Sessions die on restart; this is a deliberate
@@ -144,6 +154,41 @@ impl SessionStore {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         map.retain(|_, session| session.expires_at > Instant::now());
+    }
+
+    /// Removes every session minted by `subject` (e.g. after the user is
+    /// removed from the local users file). Returns the number removed.
+    pub(crate) fn delete_by_subject(&self, subject: &str) -> usize {
+        let mut map = self
+            .map
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let before = map.len();
+        map.retain(|_, session| session.subject != subject);
+        before - map.len()
+    }
+
+    /// Live count of sessions minted by `subject`.
+    pub(crate) fn active_count_for(&self, subject: &str) -> usize {
+        let map = self.map.lock().unwrap_or_else(|p| p.into_inner());
+        let now = Instant::now();
+        map.values()
+            .filter(|s| s.subject == subject && s.expires_at > now)
+            .count()
+    }
+
+    /// Every unexpired session, oldest-expiring first. Used by the OIDC-mode
+    /// read-only sessions view in the users API.
+    pub(crate) fn list_active(&self) -> Vec<Session> {
+        let map = self.map.lock().unwrap_or_else(|p| p.into_inner());
+        let now = Instant::now();
+        let mut sessions: Vec<Session> = map
+            .values()
+            .filter(|s| s.expires_at > now)
+            .cloned()
+            .collect();
+        sessions.sort_by(|a, b| a.subject.cmp(&b.subject));
+        sessions
     }
 }
 
@@ -440,6 +485,7 @@ pub(crate) async fn oidc_callback(
         name: name.clone(),
         role: role.clone(),
         expires_at: Instant::now() + Duration::from_secs(runtime.config.session_ttl_secs),
+        via: SessionVia::Oidc,
     };
     let session_id = state.sessions.mint(session);
 
@@ -519,13 +565,13 @@ pub(crate) fn session_for_request(
 fn session_cookie(session_id: &str, max_age: u64, secure: bool) -> String {
     let secure_attr = if secure { "; Secure" } else { "" };
     format!(
-        "{SESSION_COOKIE}={session_id}; HttpOnly; Path=/dashboard; SameSite=Lax; Max-Age={max_age}{secure_attr}"
+        "{SESSION_COOKIE}={session_id}; HttpOnly; Path=/; SameSite=Lax; Max-Age={max_age}{secure_attr}"
     )
 }
 
 fn session_cookie_clear(secure: bool) -> String {
     let secure_attr = if secure { "; Secure" } else { "" };
-    format!("{SESSION_COOKIE}=; HttpOnly; Path=/dashboard; SameSite=Lax; Max-Age=0{secure_attr}")
+    format!("{SESSION_COOKIE}=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0{secure_attr}")
 }
 
 fn pending_cookie_clear(secure: bool) -> String {

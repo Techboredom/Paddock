@@ -1,8 +1,11 @@
 use std::collections::{HashMap, HashSet};
 use std::env;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{bail, Result};
+use base64::engine::general_purpose::STANDARD as B64_STD;
+use base64::Engine;
 
 /// Runtime configuration, read from environment variables.
 #[derive(Clone, Debug)]
@@ -37,7 +40,43 @@ pub struct Config {
     /// `None` means OIDC is disabled and the dashboard uses the shared token
     /// only.
     pub oidc: Option<OidcConfig>,
+    /// Local users file path (`PADDOCK_USERS_FILE`). `None` means local mode
+    /// is disabled — there is no silent default. When set, this is the only
+    /// local-mode identity source. OIDC mode ignores it entirely (loudly).
+    /// Recommended production path: `/var/lib/paddock/users.json`.
+    pub users_file: Option<PathBuf>,
+    /// API keys configuration. In-memory dev mode when the master key is
+    /// unset; encrypted-at-rest persistence when set.
+    pub api_keys: ApiKeysConfig,
+    /// Async job registry (`PADDOCK_ASYNC_JOBS_TTL_SECS`, `PADDOCK_ASYNC_JOBS_MAX`,
+    /// `PADDOCK_ASYNC_JOBS_MAX_BODY_BYTES`).
+    pub async_jobs_ttl: Duration,
+    /// Maximum stored jobs before the oldest are evicted.
+    pub async_jobs_max: usize,
+    /// Maximum buffered body size per async job.
+    pub async_jobs_max_body_bytes: usize,
+    /// Local-mode session lifetime in seconds (`PADDOCK_LOCAL_SESSION_TTL_SECS`,
+    /// default 8 hours). Only used in local mode.
+    pub local_session_ttl_secs: u64,
 }
+
+// Recommended path for production local mode: /var/lib/paddock/users.json
+
+/// API keys configuration (`PADDOCK_KEYS_FILE`, `PADDOCK_KEYS_MASTER_KEY`,
+/// `PADDOCK_KEYS_DEV_MODE`).
+#[derive(Clone, Debug)]
+pub struct ApiKeysConfig {
+    /// Path of the encrypted keys file.
+    pub file: PathBuf,
+    /// Decoded 32-byte master key. `None` → in-memory dev mode.
+    pub master_key: Option<[u8; 32]>,
+    /// When true, forces in-memory dev mode even if the master key is set.
+    pub dev_mode: bool,
+}
+
+// Recommended path for production encrypted mode:
+// /var/lib/paddock/api_keys.json
+pub const RECOMMENDED_KEYS_FILE: &str = "/var/lib/paddock/api_keys.json";
 
 /// Optional OIDC configuration (Keycloak or any OIDC-compliant provider).
 #[derive(Clone, Debug)]
@@ -130,6 +169,13 @@ impl Config {
             dashboard_token: env_opt_str("PADDOCK_DASHBOARD_TOKEN", None)
                 .map(|token| token.trim().to_string()),
             oidc: read_oidc_config()?,
+            users_file: env_opt_str("PADDOCK_USERS_FILE", None)
+                .map(PathBuf::from),
+            api_keys: read_api_keys_config()?,
+            async_jobs_ttl: env_secs("PADDOCK_ASYNC_JOBS_TTL_SECS", Some("PADDOK_ASYNC_JOBS_TTL_SECS"), 600),
+            async_jobs_max: env_usize("PADDOCK_ASYNC_JOBS_MAX", Some("PADDOK_ASYNC_JOBS_MAX"), 512),
+            async_jobs_max_body_bytes: env_usize("PADDOCK_ASYNC_JOBS_MAX_BODY_BYTES", Some("PADDOK_ASYNC_JOBS_MAX_BODY_BYTES"), 16 * 1024 * 1024),
+            local_session_ttl_secs: env_usize("PADDOCK_LOCAL_SESSION_TTL_SECS", None, 8 * 60 * 60) as u64,
         };
         validate_backend_config(&cfg)?;
         validate_dashboard_token(&cfg)?;
@@ -319,6 +365,58 @@ pub(crate) fn validate_backend_config(cfg: &Config) -> Result<()> {
 /// credential guarding the dashboard and its mutation endpoints, so a weak
 /// or accidentally-short value should fail fast at startup rather than
 /// silently protect an ops surface with nothing.
+/// Reads the API keys configuration.
+///
+/// The master key is 32 bytes, hex (64 chars) or base64 (44 chars) encoded —
+/// either way the env var is never logged or accepted in an unparseable form.
+/// Dev mode (in-memory, no persistence) when the master key is absent or
+/// `PADDOCK_KEYS_DEV_MODE` is set.
+fn read_api_keys_config() -> Result<ApiKeysConfig> {
+    let file = env_opt_str("PADDOCK_KEYS_FILE", None)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(RECOMMENDED_KEYS_FILE));
+    let master_key = read_master_key()?;
+    let dev_mode = env_opt_str("PADDOCK_KEYS_DEV_MODE", None)
+        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off" | ""))
+        .unwrap_or(false);
+    Ok(ApiKeysConfig { file, master_key, dev_mode })
+}
+
+fn read_master_key() -> Result<Option<[u8; 32]>> {
+    let Some(raw) = env_opt_str("PADDOCK_KEYS_MASTER_KEY", None) else {
+        return Ok(None);
+    };
+    let decoded = decode_32_bytes(&raw)
+        .ok_or_else(|| {
+            anyhow::anyhow!("PADDOCK_KEYS_MASTER_KEY must be 32 bytes, hex (64 chars) or base64 (44 chars) encoded")
+        })?;
+    Ok(Some(decoded))
+}
+
+/// Decodes a 32-byte value from hex (64 chars) or base64 (44 chars).
+fn decode_32_bytes(raw: &str) -> Option<[u8; 32]> {
+    let raw = raw.trim();
+    if raw.len() == 64 {
+        if let Ok(bytes) = hex::decode(raw) {
+            if bytes.len() == 32 {
+                let mut out = [0u8; 32];
+                out.copy_from_slice(&bytes);
+                return Some(out);
+            }
+        }
+    }
+    if raw.len() == 44 {
+        if let Ok(bytes) = B64_STD.decode(raw) {
+            if bytes.len() == 32 {
+                let mut out = [0u8; 32];
+                out.copy_from_slice(&bytes);
+                return Some(out);
+            }
+        }
+    }
+    None
+}
+
 fn validate_dashboard_token(cfg: &Config) -> Result<()> {
     if let Some(token) = &cfg.dashboard_token {
         if token.len() < 16 {
@@ -344,6 +442,7 @@ mod tests {
 
     fn base_config() -> Config {
         Config {
+            users_file: None,
             listen: "127.0.0.1:0".into(),
             upstream_url: Some("http://127.0.0.1:11434".into()),
             vllm_url: None,
@@ -357,6 +456,15 @@ mod tests {
             upstream_timeout: Duration::from_secs(600),
             dashboard_token: None,
             oidc: None,
+            api_keys: ApiKeysConfig {
+                file: PathBuf::from(RECOMMENDED_KEYS_FILE),
+                master_key: None,
+                dev_mode: false,
+            },
+            async_jobs_ttl: Duration::from_secs(600),
+            async_jobs_max: 512,
+            async_jobs_max_body_bytes: 16 * 1024 * 1024,
+            local_session_ttl_secs: 8 * 60 * 60,
         }
     }
 

@@ -12,7 +12,7 @@ use tokio::sync::OwnedSemaphorePermit;
 
 use crate::config::Backend;
 use crate::queue::{Job, ModelQueue, SharedResponse, StreamingBody};
-use crate::state::{AppState, Metrics};
+use crate::state::{CallerEvent, CallerIdentity, AppState, Metrics};
 
 /// Maximum length in bytes of a `model` identifier accepted from a request body.
 pub const MAX_MODEL_NAME_LEN: usize = 256;
@@ -40,6 +40,60 @@ impl Drop for QueuedJobGuard {
             }
         }
     }
+}
+
+/// What a valid bearer-or-session credential resolves to.
+/// `strip_auth` is true when the credential came from an `Authorization`
+/// header consumed for authentication — such tokens must never leak to the
+/// upstream (they are Paddock-local credentials).
+pub(crate) struct CallerResolution {
+    pub identity: CallerIdentity,
+    pub strip_auth: bool,
+}
+
+/// Resolves the caller identity for an inference request:
+/// 1. `Authorization: Bearer <api-key>` → the key owner. An unrecognized
+///    bearer token that is not the shared break-glass token is rejected
+///    (401) — a garbage credential is a failed identity check, not an
+///    anonymous request.
+/// 2. `Authorization: Bearer <shared break-glass>` → the `break-glass`
+///    sentinel bucket (the shared token is never an identity).
+/// 3. a valid session cookie (OIDC or local password) → (subject, email)
+/// 4. anything else → the `anonymous` sentinel bucket
+#[allow(clippy::result_large_err)]
+pub(crate) fn resolve_caller(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<CallerResolution, Response> {
+    if let Some(token) = crate::auth::bearer_token(headers) {
+        if let Some(record) = state.api_keys.validate(&token) {
+            state.api_keys.mark_used(record.id.as_str());
+            return Ok(CallerResolution {
+                identity: CallerIdentity::named(record.subject.as_str(), record.email.as_deref()),
+                strip_auth: true,
+            });
+        }
+        if crate::auth::break_glass_presented(state, headers) {
+            return Ok(CallerResolution {
+                identity: CallerIdentity::break_glass(),
+                strip_auth: true,
+            });
+        }
+        return Err(error_json(
+            StatusCode::UNAUTHORIZED,
+            "invalid or revoked API key",
+        ));
+    }
+    if let Some((_, session)) = crate::oidc::session_for_request(state, headers) {
+        return Ok(CallerResolution {
+            identity: CallerIdentity::named(session.subject.as_str(), session.email.as_deref()),
+            strip_auth: false,
+        });
+    }
+    Ok(CallerResolution {
+        identity: CallerIdentity::anonymous(),
+        strip_auth: false,
+    })
 }
 
 /// Returns the `model` field of an inference JSON body, or `"unknown"`.
@@ -100,11 +154,19 @@ pub(crate) fn filter_headers(headers: &HeaderMap) -> HeaderMap {
 
 /// True when `path` is a native Ollama inference endpoint (not part of the
 /// OpenAI-compatible `/v1/*` API).
-fn is_native_ollama_inference_path(path: &str) -> bool {
+pub(crate) fn is_native_ollama_inference_path(path: &str) -> bool {
     matches!(
         path,
         "/api/chat" | "/api/generate" | "/api/embed" | "/api/embeddings"
     )
+}
+
+/// Strips the `authorization` header from `headers` — used when the token
+/// carried an endpoint-specific credential that must not leak upstream.
+pub(crate) fn strip_authorization(headers: &HeaderMap) -> HeaderMap {
+    let mut stripped = headers.clone();
+    stripped.remove(header::AUTHORIZATION);
+    stripped
 }
 
 /// True when a passthrough request targets a mutating/destructive Ollama
@@ -177,9 +239,21 @@ pub async fn queued_inference(
         return incompatible_endpoint_response(&model, &backend, uri.path());
     }
 
+    let caller_resolution = match resolve_caller(&state, &headers) {
+        Ok(resolution) => resolution,
+        Err(response) => return response,
+    };
+    let caller = caller_resolution.identity.clone();
+    let forwarded_headers = if caller_resolution.strip_auth {
+        strip_authorization(&headers)
+    } else {
+        headers.clone()
+    };
     state.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
+    state.metrics.attribute(&caller, CallerEvent::Requested);
     let Some(queue) = state.try_queue_for(&backend, &model) else {
         state.metrics.rejected_total.fetch_add(1, Ordering::Relaxed);
+        state.metrics.attribute(&caller, CallerEvent::Rejected);
         tracing::warn!(
             model = %model,
             backend = %backend.name,
@@ -195,11 +269,12 @@ pub async fn queued_inference(
         path,
         model: model.clone(),
         backend: Arc::clone(&backend),
-        headers: filter_headers(&headers),
+        headers: filter_headers(&forwarded_headers),
         body,
         deadline: Instant::now() + state.wait_timeout,
         enqueued_at: Instant::now(),
         respond: respond.clone(),
+        user: caller.clone(),
     };
 
     // Register the job as pending before it can be seen by the dispatcher,
@@ -214,6 +289,8 @@ pub async fn queued_inference(
             deadline: job.deadline,
             respond: respond.clone(),
             queue: Arc::clone(&queue),
+            user: caller.clone(),
+            is_async: false,
         },
     );
 
@@ -221,6 +298,7 @@ pub async fn queued_inference(
         // Queue is full: unregister the orphan entry.
         state.take_pending(job_id);
         state.metrics.rejected_total.fetch_add(1, Ordering::Relaxed);
+        state.metrics.attribute(&caller, CallerEvent::Rejected);
         let depth = queue.depth();
         tracing::warn!(
             model = %model,
@@ -231,6 +309,7 @@ pub async fn queued_inference(
         return queue_full_response(&model, depth);
     }
     state.metrics.queued_total.fetch_add(1, Ordering::Relaxed);
+    state.metrics.attribute(&caller, CallerEvent::Queued);
 
     let mut guard = QueuedJobGuard {
         state: Arc::clone(&state),
@@ -244,7 +323,7 @@ pub async fn queued_inference(
 }
 
 /// 400 for a request whose endpoint is not supported by the routed backend.
-fn incompatible_endpoint_response(model: &str, backend: &Backend, path: &str) -> Response {
+pub(crate) fn incompatible_endpoint_response(model: &str, backend: &Backend, path: &str) -> Response {
     error_json(
         StatusCode::BAD_REQUEST,
         format!(
@@ -255,7 +334,7 @@ fn incompatible_endpoint_response(model: &str, backend: &Backend, path: &str) ->
 }
 
 /// 400 for a request whose model is served by no configured backend.
-fn unroutable_model_response(model: &str, state: &AppState) -> Response {
+pub(crate) fn unroutable_model_response(model: &str, state: &AppState) -> Response {
     let descriptions: Vec<String> = state
         .all_backends()
         .iter()
@@ -288,6 +367,10 @@ pub async fn passthrough(
     body: Bytes,
 ) -> Response {
     let path = path_of(&uri);
+    // Unmatched dashboard paths must never leak to upstream — return 404.
+    if path.starts_with("/dashboard/") {
+        return error_json(StatusCode::NOT_FOUND, "not found");
+    }
     let Some(default) = state.default_backend.as_ref() else {
         tracing::warn!(path = %path, "passthrough endpoint with no Ollama backend configured");
         return error_json(
@@ -331,6 +414,7 @@ pub async fn passthrough(
             upstream,
             Vec::new(),
             (None, None),
+            &CallerIdentity::anonymous(),
         ),
         Err(err) => {
             state
@@ -351,6 +435,7 @@ pub(crate) fn upstream_response(
     upstream: reqwest::Response,
     extra_headers: Vec<(String, String)>,
     permits: (Option<OwnedSemaphorePermit>, Option<OwnedSemaphorePermit>),
+    user: &CallerIdentity,
 ) -> Response {
     let status = upstream.status();
 
@@ -380,7 +465,13 @@ pub(crate) fn upstream_response(
     }
 
     let stream = upstream.bytes_stream();
-    let body = Body::from_stream(StreamingBody::new(stream, metrics, queue, permits));
+    let body = Body::from_stream(StreamingBody::new(
+        stream,
+        metrics,
+        queue,
+        permits,
+        user.clone(),
+    ));
     builder
         .body(body)
         .expect("status and headers built above are always valid")
@@ -397,7 +488,7 @@ pub(crate) fn queue_full_response(model: &str, depth: usize) -> Response {
         .expect("static response")
 }
 
-fn too_many_model_queues_response() -> Response {
+pub(crate) fn too_many_model_queues_response() -> Response {
     Response::builder()
         .status(StatusCode::SERVICE_UNAVAILABLE)
         .header(header::RETRY_AFTER, "2")

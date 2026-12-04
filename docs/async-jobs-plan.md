@@ -1,6 +1,6 @@
 # Async jobs — clients can disconnect and come back later — design notes
 
-Status: **proposal / planning**. This plan covers a new client-facing
+Status: **implemented (2026-12-03)**. This plan covers a new client-facing
 capability: a caller submits an inference request, disconnects while the job
 ais still in the queue or in flight, and later retrieves the completed
 response.
@@ -69,7 +69,7 @@ Client-facing shape (the exact spellings are a phase-1 decision):
                   "body": "…" } }` — `response` only present when completed.
   - `404` for unknown/expired/foreign-token jobs.
   - `410`/`422` semantics would mirror the sync path (see Open questions).
-- `DELETE /v1/jobs/{job_id}` (new, phase 2 — optional) — caller-side cancel
+- `DELETE /v1/jobs/{token}` (implemented; polled 2026-12-04) — the capability-holding caller cancels a waiting job (`200` + `{"cancelled": true}`; the record stays so the caller can poll the 410 outcome) or removes the record for running/resolved jobs (`200` + `{"deleted": true}`), else `404`.
   of a waiting job. Admin cancellation via the dashboard stays unchanged.
 
 Keeping the sync endpoints unchanged: `POST /v1/chat/completions`,
@@ -197,9 +197,10 @@ later client would be able to guess another job's id and fetch its response
    random token + background collector + bounded registry + size cap;
    sync path unchanged; dashboard unchanged except that async jobs show up
    as waiting jobs.
-2. **Polish** (optional, later): dashboard "async" marker, caller-only
-   retrieval (identity binding), retention/TTL configurability,
-   `GET /v1/jobs/{token}?status=min` for cheap polling.
+2. **Polish** (done, 2026-12-04): dashboard "async" marker, caller-only
+   retrieval (identity binding), retention/TTL configurability — and
+   `DELETE /v1/jobs/{token}` caller-side cancel. `GET /v1/jobs/{token}?status=min`
+   for cheap polling remains open.
 
 ## Testing notes
 
@@ -229,11 +230,12 @@ later client would be able to guess another job's id and fetch its response
   shapes on the sync endpoints. A header-based opt-in (e.g. `X-Async: true`)
   is a possible lightweight alternative; it is rejected because it changes
   the sync endpoints' response shape (202 + envelope instead of the body).
-- **Retrieval identity binding.** Capability token only (any holder can
-  retrieve) vs. same-identity retrieval (session/API key must match the
-  creator). Recommend capability token in phase 1 — it is simple, honest
-  (documented), and works for anonymous/API clients. Identity binding is a
-  phase-2 addition once per-user tracking lands.
+- **Retrieval identity binding.** Capability token only vs. same-identity
+  retrieval. **Decided 2026-12-04 (phase 2):** jobs submitted with an
+  authenticated credential are owner-bound — the creator's session or API-key
+  subject must match at read/delete time (mismatch → 404, never distinguish
+  existence). Anonymous/break-glass submissions stay capability-only (the
+  caller has no identity to bind).
 - **Stored response re-read semantics.** Re-servable? (yes, TTL-bounded) vs.
   single-shot. Recommend re-readable within TTL (simpler client logic).
 - **Streaming in async mode.** Buffered full body (recommended for phase 1)
@@ -242,9 +244,11 @@ later client would be able to guess another job's id and fetch its response
   contract (e.g. stored SSE replay); defer it.
 - **TTL / cap values.** 10 min TTL, 512 entries, 16 MiB body cap — all
   recommendations; revisit with real usage.
-- **Admin vs caller cancel.** Caller-side cancel (phase 2) vs. admin-only
-  cancel (phase 1). Recommend phase 1 admin-only via dashboard; caller cancel
-  deferred until identity binding is decided.
+- **Admin vs caller cancel.** Admin-only cancel (phase 1). **Decided
+  2026-12-04 (phase 2):** `DELETE /v1/jobs/{token}` cancels a waiting job
+  through the same mechanism as the admin path (record stays; the caller
+  polls the 410 envelope). Running/resolved jobs cannot be cancelled — the
+  record is removed.
 - **Response on error: keep the upstream's error body or normalize it.**
   Recommend keeping the exact upstream body/status (it is already what the
   sync path returns) — do not invent a new shape.

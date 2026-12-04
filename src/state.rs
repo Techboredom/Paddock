@@ -6,13 +6,90 @@ use std::time::{Duration, Instant};
 use reqwest::Client;
 use tokio::sync::Semaphore;
 
+use anyhow::{Context, Result};
+
+use crate::api_keys::{KeyMode, KeyStore};
+use crate::async_jobs::CompletedJobs;
 use crate::config::{Backend, Config};
 use crate::queue::{spawn_dispatcher, ModelQueue, SharedResponse};
+use crate::users::UsersFile;
 
 /// Maximum number of distinct `(backend, model)` queues and token-usage
 /// buckets tracked concurrently in memory. When full, idle queues are evicted
 /// and their background dispatchers shut down before allocating a new queue.
 pub const MAX_MODEL_QUEUES: usize = 256;
+
+/// Subject used for requests with no identifiable caller (no session cookie).
+pub const ANONYMOUS_SUBJECT: &str = "anonymous";
+/// Subject used for requests bearing the shared break-glass token. A shared
+/// credential is not an identity, so it gets its own visible bucket.
+pub const BREAK_GLASS_SUBJECT: &str = "break-glass";
+
+/// Caller identity carried end-to-end by a queued job: attribution for the
+/// per-user usage buckets (see the per-user tracking plan).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallerIdentity {
+    /// Stable subject: OIDC subject, local username, or the sentinel above.
+    pub subject: String,
+    /// Email for admin-visible display; `None` for anonymous/unattributed.
+    pub email: Option<String>,
+}
+
+impl CallerIdentity {
+    pub fn anonymous() -> Self {
+        Self { subject: ANONYMOUS_SUBJECT.to_string(), email: None }
+    }
+
+    pub fn break_glass() -> Self {
+        Self { subject: BREAK_GLASS_SUBJECT.to_string(), email: None }
+    }
+
+    pub fn named(subject: &str, email: Option<&str>) -> Self {
+        Self { subject: subject.to_string(), email: email.map(|e| e.to_string()) }
+    }
+
+    /// True when the caller has no identifiable identity (either sentinel).
+    pub fn is_anonymous(&self) -> bool {
+        self.subject == ANONYMOUS_SUBJECT || self.subject == BREAK_GLASS_SUBJECT
+    }
+}
+
+/// Specials are always sorted ahead of named users in per-user snapshots.
+pub fn is_special_subject(subject: &str) -> bool {
+    subject == ANONYMOUS_SUBJECT || subject == BREAK_GLASS_SUBJECT
+}
+
+/// Event kinds recorded into per-user buckets, alongside the global counters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallerEvent {
+    Requested,
+    Queued,
+    Rejected,
+    TimedOut,
+    UpstreamError,
+    Cancelled,
+}
+
+/// Per-user token/request totals (bounded like the per-model buckets).
+#[derive(Debug, Clone, Default)]
+pub struct UserTotals {
+    pub email: Option<String>,
+    pub requests: u64,
+    pub queued: u64,
+    pub rejected: u64,
+    pub timeouts: u64,
+    pub upstream_errors: u64,
+    pub cancellations: u64,
+    pub prompt: u64,
+    pub completion: u64,
+}
+
+impl UserTotals {
+    /// `requests` doubles as the sort key; tokens for the dashboard.
+    pub fn tokens(&self) -> u64 {
+        self.prompt + self.completion
+    }
+}
 
 /// A job that has been accepted into the queue but has not yet been
 /// forwarded to a backend. Tracked in the `AppState::pending` registry so the
@@ -25,6 +102,10 @@ pub(crate) struct PendingJob {
     pub deadline: Instant,
     pub respond: SharedResponse,
     pub(crate) queue: Arc<ModelQueue>,
+    /// Caller identity carried by this job (see `CallerIdentity`).
+    pub user: CallerIdentity,
+    /// True when this job was submitted via `POST /v1/jobs` (async).
+    pub is_async: bool,
 }
 
 /// Token usage totals for one (backend, model) pair.
@@ -53,11 +134,20 @@ pub struct Metrics {
     pub completion_tokens_total: AtomicU64,
     /// Per-(backend, model) token totals, used by the dashboard.
     per_model_tokens: Mutex<HashMap<(String, String), TokenTotals>>,
+    /// Per-user totals, bounded to MAX_MODEL_QUEUES (lowest-requests eviction).
+    per_user_tokens: Mutex<HashMap<String, UserTotals>>,
 }
 
 impl Metrics {
     /// Records the token usage of one queued response.
-    pub fn record_tokens(&self, backend: &str, model: &str, prompt: u64, completion: u64) {
+    pub fn record_tokens(
+        &self,
+        backend: &str,
+        model: &str,
+        prompt: u64,
+        completion: u64,
+        user: &CallerIdentity,
+    ) {
         self.prompt_tokens_total.fetch_add(prompt, Ordering::SeqCst);
         self.completion_tokens_total
             .fetch_add(completion, Ordering::SeqCst);
@@ -79,6 +169,26 @@ impl Metrics {
         entry.prompt += prompt;
         entry.completion += completion;
         entry.requests += 1;
+
+        let mut per_user = self
+            .per_user_tokens
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !per_user.contains_key(&user.subject) && per_user.len() >= MAX_MODEL_QUEUES {
+            if let Some(evict_key) = per_user
+                .iter()
+                .min_by_key(|(_, totals)| totals.requests)
+                .map(|(k, _)| k.clone())
+            {
+                per_user.remove(&evict_key);
+            }
+        }
+        let user_entry = per_user.entry(user.subject.clone()).or_default();
+        if user_entry.email.is_none() {
+            user_entry.email = user.email.clone();
+        }
+        user_entry.prompt += prompt;
+        user_entry.completion += completion;
     }
 
     /// `(prompt_total, completion_total, per-(backend, model) totals)`.
@@ -96,6 +206,60 @@ impl Metrics {
     }
 }
 
+impl Metrics {
+    /// Records one event for the caller. `Requested` mirrors the global
+    /// `requests_total` increment; `Queued` the global `queued_total`;
+    /// `Rejected` the two `rejected_total` points; `TimedOut` mirrors
+    /// `queue_timeouts_total`; `UpstreamError` mirrors `upstream_errors_total`;
+    /// `Cancelled` counts operator cancellations attributed to the acting admin.
+    pub fn attribute(&self, caller: &CallerIdentity, event: CallerEvent) {
+        let mut per = self
+            .per_user_tokens
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !per.contains_key(&caller.subject) && per.len() >= MAX_MODEL_QUEUES {
+            if let Some(evict_key) = per
+                .iter()
+                .min_by_key(|(_, totals)| totals.requests)
+                .map(|(k, _)| k.clone())
+            {
+                per.remove(&evict_key);
+            }
+        }
+        let entry = per.entry(caller.subject.clone()).or_default();
+        if entry.email.is_none() {
+            entry.email = caller.email.clone();
+        }
+        match event {
+            CallerEvent::Requested => entry.requests += 1,
+            CallerEvent::Queued => entry.queued += 1,
+            CallerEvent::Rejected => entry.rejected += 1,
+            CallerEvent::TimedOut => entry.timeouts += 1,
+            CallerEvent::UpstreamError => entry.upstream_errors += 1,
+            CallerEvent::Cancelled => entry.cancellations += 1,
+        }
+    }
+
+    /// Snapshot of per-user totals: specials (anonymous/break-glass) first,
+    /// then named users by requests desc.
+    pub fn per_user_snapshot(&self) -> Vec<(String, UserTotals)> {
+        let per = self
+            .per_user_tokens
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut out: Vec<(String, UserTotals)> = per.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        out.sort_by(|(a_subject, a), (b_subject, b)| {
+            let a_special = is_special_subject(a_subject) as u8;
+            let b_special = is_special_subject(b_subject) as u8;
+            b_special
+                .cmp(&a_special)
+                .then(b.requests.cmp(&a.requests))
+                .then(a_subject.to_lowercase().as_str().cmp(b_subject.to_lowercase().as_str()))
+        });
+        out
+    }
+}
+
 impl Default for Metrics {
     fn default() -> Self {
         Self {
@@ -108,6 +272,7 @@ impl Default for Metrics {
             prompt_tokens_total: AtomicU64::new(0),
             completion_tokens_total: AtomicU64::new(0),
             per_model_tokens: Mutex::new(HashMap::new()),
+            per_user_tokens: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -139,10 +304,21 @@ pub struct AppState {
     pub(crate) oidc_runtime: Option<crate::oidc::OidcRuntime>,
     /// In-memory sessions issued by the OIDC flow.
     pub(crate) sessions: crate::oidc::SessionStore,
+    /// Local users file store (local mode only). `None` in OIDC mode.
+    pub users: Option<Arc<UsersFile>>,
+    /// API key store. Always present: encrypted mode when the master key is
+    /// configured, in-memory dev mode otherwise (loudly).
+    pub api_keys: Arc<KeyStore>,
+    /// Async job registry (`/v1/jobs`). Bounded and TTL'd (in-memory only).
+    pub(crate) async_jobs: Arc<CompletedJobs>,
+    /// Maximum buffered body size per async job.
+    pub(crate) async_max_body_bytes: usize,
+    /// Local-mode session lifetime in seconds.
+    pub local_session_ttl_secs: u64,
 }
 
 impl AppState {
-    pub fn new(cfg: Config) -> Self {
+    pub fn new(cfg: Config) -> Result<Self> {
         let upstream = Client::builder()
             .timeout(cfg.upstream_timeout)
             .connect_timeout(Duration::from_secs(10))
@@ -181,11 +357,12 @@ impl AppState {
             }));
         }
 
-        Self {
+        let global_sem = Arc::new(Semaphore::new(cfg.global_concurrency.max(1)));
+        Ok(Self {
             upstream,
             default_backend,
             named_backends,
-            global_sem: Arc::new(Semaphore::new(cfg.global_concurrency.max(1))),
+            global_sem,
             model_concurrency: cfg.model_concurrency.max(1),
             max_queue_per_model: cfg.max_queue_per_model.max(1),
             wait_timeout: cfg.wait_timeout,
@@ -196,7 +373,12 @@ impl AppState {
             models: Mutex::new(HashMap::new()),
             oidc_runtime: cfg.oidc.clone().map(crate::oidc::OidcRuntime::new),
             sessions: crate::oidc::SessionStore::default(),
-        }
+            users: load_users_store(&cfg)?,
+            api_keys: load_api_keys_store(&cfg)?,
+            async_jobs: Arc::new(CompletedJobs::new(cfg.async_jobs_max, cfg.async_jobs_ttl)),
+            async_max_body_bytes: cfg.async_jobs_max_body_bytes,
+            local_session_ttl_secs: cfg.local_session_ttl_secs,
+        })
     }
 
     /// Resolves the backend that should serve `model`.
@@ -382,4 +564,54 @@ impl AppState {
             })
             .collect()
     }
+}
+
+/// Builds the users store from config. Local mode is opt-in: a store exists
+/// only when `PADDOCK_USERS_FILE` is set.
+///
+/// - OIDC mode (`cfg.oidc` set): the local file is disabled loudly — any
+///   configured path is ignored with a warning; the store is `None`.
+/// - Not configured: `None` (legacy shared-token or unauthenticated mode).
+/// - Configured: the file is loaded; a corrupt file fails startup (never a
+///   silent drop).
+fn load_api_keys_store(cfg: &Config) -> Result<Arc<KeyStore>> {
+    let encrypted = cfg.api_keys.master_key.is_some() && !cfg.api_keys.dev_mode;
+    let mode = if encrypted { KeyMode::Encrypted } else { KeyMode::InMemory };
+    if encrypted {
+        let master = cfg.api_keys.master_key.unwrap();
+        let store = KeyStore::load(cfg.api_keys.file.clone(), mode, Some(&master))
+            .with_context(|| format!("failed to load API keys file {}", cfg.api_keys.file.display()))?;
+        tracing::info!(path = %cfg.api_keys.file.display(), mode = "encrypted", keys = store.len(), "API keys store loaded");
+        Ok(Arc::new(store))
+    } else {
+        // Explicit dev mode (PADDOCK_KEYS_DEV_MODE=1) or absent master key:
+        // in-memory fallback. Keys are issued and held in memory only; a
+        // restart loses every key. Loud on startup, and the dashboard shows
+        // the same banner.
+        tracing::warn!(
+            "PADDOCK_KEYS_MASTER_KEY is unset (or PADDOCK_KEYS_DEV_MODE=1); API keys are in-memory only, nothing is persisted and every restart invalidates all keys"
+        );
+        let store = KeyStore::load(cfg.api_keys.file.clone(), KeyMode::InMemory, None)
+            .context("failed to initialize in-memory API keys store")?;
+        Ok(Arc::new(store))
+    }
+}
+
+fn load_users_store(cfg: &Config) -> Result<Option<Arc<UsersFile>>> {
+    if cfg.oidc.is_some() {
+        if let Some(path) = &cfg.users_file {
+            tracing::warn!(
+                path = %path.display(),
+                "PADDOCK_USERS_FILE is set but OIDC is enabled; the local users file is disabled (ignored). Manage users in the OIDC provider."
+            );
+        }
+        return Ok(None);
+    }
+    let Some(path) = cfg.users_file.as_ref() else {
+        return Ok(None);
+    };
+    let store = UsersFile::load(path.clone())
+        .with_context(|| format!("failed to load local users file {}", path.display()))?;
+    tracing::info!(path = %path.display(), users = store.len(), "local users store loaded");
+    Ok(Some(Arc::new(store)))
 }

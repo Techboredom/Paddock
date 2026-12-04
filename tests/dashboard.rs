@@ -93,6 +93,12 @@ fn test_config(addr: SocketAddr) -> Config {
         upstream_timeout: Duration::from_secs(30),
         dashboard_token: None,
         oidc: None,
+        users_file: None,
+        api_keys: paddock::config::ApiKeysConfig { file: std::path::PathBuf::from("/var/lib/paddock/api_keys.json"), master_key: None, dev_mode: false },
+        async_jobs_ttl: Duration::from_secs(600),
+        async_jobs_max: 512,
+        async_jobs_max_body_bytes: 16 * 1024 * 1024,
+        local_session_ttl_secs: 8 * 60 * 60,
     }
 }
 
@@ -140,9 +146,56 @@ fn post_request(uri: &str, body: String) -> Request<Body> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cards_carry_plain_language_hints() {
+    let addr = spawn(ollama_mock()).await;
+    let app = build_router(Arc::new(AppState::new(test_config(addr)).unwrap()));
+
+    let (status, body) = send(app, get_request("/dashboard")).await;
+
+    assert_eq!(status, StatusCode::OK);
+    for snippet in [
+        "id=\"card-waiting\"",
+        "id=\"card-active\"",
+        "id=\"card-avg-wait\"",
+        "id=\"card-prompt\"",
+        "id=\"card-completion\"",
+        "requests queued for a free slot",
+        "requests flowing to a backend",
+        "mean time spent in queue since startup",
+        "tokens sent to the model",
+        "tokens the model generated",
+        ".card .hint",
+    ] {
+        assert!(body.contains(snippet), "dashboard cards must contain {snippet}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keys_section_present_in_dashboard_html() {
+    let addr = spawn(ollama_mock()).await;
+    let app = build_router(Arc::new(AppState::new(test_config(addr)).unwrap()));
+
+    let (status, body) = send(app, get_request("/dashboard")).await;
+
+    assert_eq!(status, StatusCode::OK);
+    for snippet in [
+        "id=\"keys-section\"",
+        "id=\"keys-create-form\"",
+        "id=\"keys-body\"",
+        "id=\"keys-status\"",
+        "id=\"key-secret\"",
+        "refreshKeys()",
+        "button.key-add",
+        "button.key-revoke",
+    ] {
+        assert!(body.contains(snippet), "dashboard must contain {snippet}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dashboard_page_serves_html() {
     let addr = spawn(ollama_mock()).await;
-    let app = build_router(Arc::new(AppState::new(test_config(addr))));
+    let app = build_router(Arc::new(AppState::new(test_config(addr)).unwrap()));
 
     let (status, body) = send(app, get_request("/dashboard")).await;
 
@@ -156,7 +209,7 @@ async fn dashboard_page_serves_html() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn queues_endpoint_reports_stats_and_served_waits() {
     let addr = spawn(ollama_mock()).await;
-    let app = build_router(Arc::new(AppState::new(test_config(addr))));
+    let app = build_router(Arc::new(AppState::new(test_config(addr)).unwrap()));
 
     let (status, _) = send(app.clone(), chat_request("test")).await;
     assert_eq!(status, StatusCode::OK);
@@ -181,7 +234,7 @@ async fn queues_endpoint_reports_stats_and_served_waits() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn jobs_endpoint_lists_and_delete_cancels_a_waiting_job() {
     let addr = spawn(slow_mock(Duration::from_millis(400))).await;
-    let app = build_router(Arc::new(AppState::new(test_config(addr))));
+    let app = build_router(Arc::new(AppState::new(test_config(addr)).unwrap()));
 
     // First request occupies the single global slot.
     let first = tokio::spawn(send(app.clone(), chat_request("test")));
@@ -239,7 +292,7 @@ async fn jobs_endpoint_lists_and_delete_cancels_a_waiting_job() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn delete_unknown_job_returns_404() {
     let addr = spawn(ollama_mock()).await;
-    let app = build_router(Arc::new(AppState::new(test_config(addr))));
+    let app = build_router(Arc::new(AppState::new(test_config(addr)).unwrap()));
 
     let request = Request::builder()
         .method(Method::DELETE)
@@ -255,7 +308,7 @@ async fn delete_unknown_job_returns_404() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn usage_endpoint_counts_ollama_native_tokens() {
     let addr = spawn(ollama_mock()).await;
-    let app = build_router(Arc::new(AppState::new(test_config(addr))));
+    let app = build_router(Arc::new(AppState::new(test_config(addr)).unwrap()));
 
     let (status, _) = send(app.clone(), chat_request("test")).await;
     assert_eq!(status, StatusCode::OK);
@@ -281,7 +334,7 @@ async fn usage_endpoint_counts_ollama_native_tokens() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn usage_endpoint_counts_openai_usage_block() {
     let addr = spawn(openai_mock()).await;
-    let app = build_router(Arc::new(AppState::new(test_config(addr))));
+    let app = build_router(Arc::new(AppState::new(test_config(addr)).unwrap()));
 
     let request = post_request(
         "/v1/chat/completions",
@@ -302,7 +355,7 @@ async fn usage_endpoint_counts_openai_usage_block() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancel_job_waiting_in_deque() {
     let addr = spawn(slow_mock(Duration::from_millis(400))).await;
-    let app = build_router(Arc::new(AppState::new(test_config(addr))));
+    let app = build_router(Arc::new(AppState::new(test_config(addr)).unwrap()));
 
     // Job 1 occupies the single global slot.
     let first = tokio::spawn(send(app.clone(), chat_request("test")));
@@ -345,7 +398,7 @@ async fn cancel_job_waiting_in_deque() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancel_forwarded_job_returns_404() {
     let addr = spawn(slow_mock(Duration::from_millis(400))).await;
-    let app = build_router(Arc::new(AppState::new(test_config(addr))));
+    let app = build_router(Arc::new(AppState::new(test_config(addr)).unwrap()));
 
     // Job 1 occupies the single global slot and is forwarded to the mock.
     // Job 2 waits in the dispatcher.

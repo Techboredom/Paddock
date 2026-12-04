@@ -1,0 +1,168 @@
+# Phase 3 — deferred items (consolidated)
+
+Status: **proposed (not implemented)**. Companion design notes and the four
+phase-1/2 plans (`per-user-tracking-plan`, `api-keys-plan`, `async-jobs-plan`,
+`user-model-plan`).
+
+This document exists so that deferred items are **tracked somewhere with a
+stable home** instead of disappearing into a handful of footnotes across the
+plans. Each item here is self-contained: what it is, why it was deferred,
+what phase 3 would do, and its rough size. Nothing here is committed work —
+items are listed in the suggested order, but each can be pulled or skipped
+independently.
+
+## Items
+
+### 3.1 API keys — admin global view + admin revoke
+
+**Why deferred:** the phase-2 owner-only scope was kept tight on purpose
+(`docs/plans/api-keys-plan.md` §5.6, §9).
+**What it would do:**
+
+- `GET /dashboard/api/admin/keys` (admin-only, separate namespace so the
+  owner-only `/dashboard/api/keys*` contract is untouched): all keys across
+  all users — `{id, subject, email, role, created_at, last_used_at}`, never
+  secrets.
+- `DELETE /dashboard/api/admin/keys/{kid}` (admin-only): revoke any user's
+  key; audit log `key_revoked` with `admin=<admin subject> target=<owner>`.
+- Dashboard: an admin-only section (alongside the owner-only own-keys card)
+  listing every user's keys with revoke buttons, mirroring the users-card
+  pattern.
+**Size:** small (routes + one dashboard section + tests). **Risk:** low —
+the admin gate pattern is proven by the users/usage routes; the key store
+already exposes `admin_all()`.
+
+### 3.2 Rate limiting / lockout (login + async endpoints)
+
+**Why deferred:** user-model plan §6.6 defers login rate limiting (per-IP
+backoff after failures on the OIDC login endpoint); async-jobs plan §9
+documents that the async endpoints have no rate limit (retry storms).
+**What it would do:**
+
+- A small in-process limiter (per IP, token-bucket or failure-count
+  threshold) on the login/setup endpoints (`/dashboard/login`,
+  `/dashboard/setup`, `/dashboard/auth/login`) and on the async endpoints
+  (`POST /v1/jobs`).
+- 429 responses with a `Retry-After` header; the dashboard surfaces the
+  state instead of silently failing.
+- Document the trust boundary: this is not a WAF — it slows brute force,
+  it does not replace provider-side limits.
+**Size:** medium. **Risk:** medium — a shared limiter must not lock out the
+whole dashboard; test the failure-to-blocked transition and the dashboard
+recovery path.
+
+### 3.3 Audit log file destination
+
+**Why deferred:** user-model plan §6.4 ships structured stdout logs only
+(`tracing`); a dedicated file is explicitly deferred.
+**What it would do:**
+
+- A file sink (e.g. `PADDOCK_AUDIT_FILE`, rolling, mode `0600`) for
+  structured audit events (auth, user mutations, key mint/revoke, job
+  cancellation, login failures).
+- Keep stdout as the default; the file is an opt-in addition, not a
+  replacement.
+**Size:** medium. **Risk:** low — serializable events already exist;
+persistence must be bounded/rotated or it grows forever.
+
+### 3.4 Persistent async job storage
+
+**Why deferred:** async-jobs plan §9 — restart → 404 is the documented
+contract (consistent with sessions and metrics).
+**What it would do:**
+
+- Persist the registry (and its TTL/cap eviction semantics) across restarts
+  — e.g. an append-only file or the users/keys persistence pattern.
+- Define the crash/restart contract explicitly (retrieval after a crash,
+  TTL semantics across restart, max-body-bytes interplay).
+**Size:** large (architectural). **Risk:** medium-high — changes the
+"crash-losing by design" contract; needs a dedicated design pass, not an
+item to squeeze in.
+
+### 3.5 Async job cheap polling
+
+**Why deferred:** async-jobs plan §2/§9 (open question).
+**What it would do:** `GET /v1/jobs/{token}?status=min` returning only
+`{"job_id", "status"}` — cheap polling for the common case, avoiding the
+full envelope (including the buffered body) for clients that are only
+waiting for completion.
+**Size:** small. **Risk:** low.
+
+### 3.6 Async streaming
+
+**Why deferred:** async-jobs plan §2 non-goals and §4 (buffered full body
+by design); open question on stored-SSE replay.
+**What it would do:** store the response as an SSE-style stream and replay
+it on retrieval instead of a single buffered body, so very large/long
+responses don't exhaust memory or the 16 MiB cap.
+**Size:** large (contract change: retrieval response shape, TTL bounds,
+cap semantics). **Risk:** medium — changes the client contract; keep the
+buffered path as the default and make streaming opt-in.
+
+### 3.7 Per-user tracking: owner-side counters + decay
+
+**Why deferred:** per-user-tracking plan §9 — attribution is shipped;
+owner-side counters are deferred; decay of stale buckets is deferred
+(the table is labeled "as of latest activity" meanwhile).
+**What it would do:**
+
+- Owner-side cancel tracking: count cancellations attributed to the job
+  owner as well as the acting operator (currently operator-only).
+- Decay/eviction policy for stale buckets — e.g. fade or drop buckets
+  with no activity past N hours, or show "last seen" alongside.
+**Size:** small-medium. **Risk:** low-medium — changes which numbers the
+per-user table shows; keep the existing attribution semantics intact.
+
+### 3.8 Master key rotation automation
+
+**Why deferred:** api-keys plan §9 — rotation is a manual re-encrypt pass
+today (read with old key, write with new, swap env).
+**What it would do:**
+
+- Documented runbook + optional in-app rotate flow: re-read with the old
+  master key, write with the new, remove the old key (operator-driven;
+  no automatic env-var swapping).
+- Keep the never-log-secrets discipline.
+**Size:** medium (runbook + a guarded in-app route, or documentation only —
+decide). **Risk:** medium — this touches the one irreversible data path in
+the service; keep it operator-driven and loud.
+
+### 3.9 Per-user eviction policy
+
+**Why deferred:** per-user-tracking plan §9 — the `lowest requests` eviction
+heuristic is acceptable for phase 1 but is a heuristic.
+**What it would do:** review the eviction policy — e.g. evict by
+last-activity or by (requests × recency) instead of pure request count —
+and add a dashboard hint when a bucket was evicted.
+**Size:** small. **Risk:** low — metrics-only change.
+
+## Suggested order
+
+1. **3.1 API keys — admin global view + admin revoke** — the only numbered
+   phase 3 in the plans; small; unblocks admin visibility over the keys
+   feature.
+2. **3.8 Master key rotation automation/runbook** — same feature area,
+   small adjacent work; documentation-first if desired.
+3. **3.5 Async jobs cheap polling** — small API addition, no contract
+   change; useful for any client polling in a loop.
+4. **3.7 Per-user counters + decay** — metrics polish on a shipped feature.
+5. **3.9 Per-user eviction policy** — same feature, small.
+6. **3.3 Audit log file destination** — ops feature; needs a decision on
+   bounded/rotated storage.
+7. **3.2 Rate limiting / lockout** — the largest near-term security item;
+   real design pass (thresholds, per-IP behavior, dashboard visibility).
+8. **3.4 Persistent async job storage** — architectural; needs its own plan.
+9. **3.6 Async streaming** — contract change; needs its own plan.
+
+Items 8 and 9 are explicitly gated: do not start them without a design
+pass. Everything else is small to medium.
+
+## Conventions for phase 3
+
+- Same discipline as phases 1/2: grounded in current code, concrete
+  signatures, acceptance tests, definition of done, no regressions to the
+  existing suites.
+- Keep the phase-1/2 plans as the source of truth for shipped behavior;
+  this plan tracks only what is *not* shipped.
+- When an item is done, mark it here **and** in its source plan (see the
+  pointers below).

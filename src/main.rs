@@ -29,7 +29,7 @@ async fn main() -> Result<()> {
         "paddock starting"
     );
 
-    let state = Arc::new(AppState::new(cfg.clone()));
+    let state = Arc::new(AppState::new(cfg.clone()).context("failed to initialize application state")?);
     let app = build_router(state);
 
     let listener = tokio::net::TcpListener::bind(&cfg.listen)

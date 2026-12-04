@@ -50,6 +50,12 @@ fn token_config(addr: SocketAddr, token: Option<&str>) -> Config {
         upstream_timeout: Duration::from_secs(30),
         dashboard_token: token.map(|t| t.to_string()),
         oidc: None,
+        users_file: None,
+        api_keys: paddock::config::ApiKeysConfig { file: std::path::PathBuf::from("/var/lib/paddock/api_keys.json"), master_key: None, dev_mode: false },
+        async_jobs_ttl: Duration::from_secs(600),
+        async_jobs_max: 512,
+        async_jobs_max_body_bytes: 16 * 1024 * 1024,
+        local_session_ttl_secs: 8 * 60 * 60,
     }
 }
 
@@ -89,7 +95,7 @@ const GOOD_TOKEN: &str = "test-token-1234567890";
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unset_token_keeps_dashboard_open() {
     let addr = spawn(mock()).await;
-    let app = build_router(Arc::new(AppState::new(token_config(addr, None))));
+    let app = build_router(Arc::new(AppState::new(token_config(addr, None)).unwrap()));
 
     let (status, _, _) = send(app, get("/dashboard")).await;
     assert_eq!(status, StatusCode::OK);
@@ -98,10 +104,13 @@ async fn unset_token_keeps_dashboard_open() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn page_redirects_to_login_and_api_is_401_when_token_set() {
     let addr = spawn(mock()).await;
-    let app = build_router(Arc::new(AppState::new(token_config(
-        addr,
-        Some(GOOD_TOKEN),
-    ))));
+    let app = build_router(Arc::new(
+        AppState::new(token_config(
+            addr,
+            Some(GOOD_TOKEN),
+        ))
+        .unwrap(),
+    ));
 
     let (status, _, headers) = send(app.clone(), get("/dashboard")).await;
     assert_eq!(
@@ -125,10 +134,13 @@ async fn page_redirects_to_login_and_api_is_401_when_token_set() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn api_accepts_bearer_header_and_cookie() {
     let addr = spawn(mock()).await;
-    let app = build_router(Arc::new(AppState::new(token_config(
-        addr,
-        Some(GOOD_TOKEN),
-    ))));
+    let app = build_router(Arc::new(
+        AppState::new(token_config(
+            addr,
+            Some(GOOD_TOKEN),
+        ))
+        .unwrap(),
+    ));
 
     // Bearer header works.
     let request = Request::builder()
@@ -164,10 +176,13 @@ async fn api_accepts_bearer_header_and_cookie() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn login_submit_sets_cookie_and_redirects() {
     let addr = spawn(mock()).await;
-    let app = build_router(Arc::new(AppState::new(token_config(
-        addr,
-        Some(GOOD_TOKEN),
-    ))));
+    let app = build_router(Arc::new(
+        AppState::new(token_config(
+            addr,
+            Some(GOOD_TOKEN),
+        ))
+        .unwrap(),
+    ));
 
     let (status, _, headers) = send(
         app.clone(),
@@ -201,10 +216,13 @@ async fn login_submit_sets_cookie_and_redirects() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn login_submit_rejects_wrong_token() {
     let addr = spawn(mock()).await;
-    let app = build_router(Arc::new(AppState::new(token_config(
-        addr,
-        Some(GOOD_TOKEN),
-    ))));
+    let app = build_router(Arc::new(
+        AppState::new(token_config(
+            addr,
+            Some(GOOD_TOKEN),
+        ))
+        .unwrap(),
+    ));
 
     let (status, body, headers) = send(
         app.clone(),
@@ -222,10 +240,13 @@ async fn login_submit_rejects_wrong_token() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn delete_job_and_usage_are_gated_too() {
     let addr = spawn(mock()).await;
-    let app = build_router(Arc::new(AppState::new(token_config(
-        addr,
-        Some(GOOD_TOKEN),
-    ))));
+    let app = build_router(Arc::new(
+        AppState::new(token_config(
+            addr,
+            Some(GOOD_TOKEN),
+        ))
+        .unwrap(),
+    ));
 
     // Without auth, usage and jobs listing are rejected.
     for uri in ["/dashboard/api/usage", "/dashboard/api/jobs"] {
@@ -248,10 +269,13 @@ async fn delete_job_and_usage_are_gated_too() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dashboard_page_with_valid_cookie_renders() {
     let addr = spawn(mock()).await;
-    let app = build_router(Arc::new(AppState::new(token_config(
-        addr,
-        Some(GOOD_TOKEN),
-    ))));
+    let app = build_router(Arc::new(
+        AppState::new(token_config(
+            addr,
+            Some(GOOD_TOKEN),
+        ))
+        .unwrap(),
+    ));
 
     let request = Request::builder()
         .method(Method::GET)

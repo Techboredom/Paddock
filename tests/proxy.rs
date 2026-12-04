@@ -85,6 +85,12 @@ fn test_config(addr: SocketAddr) -> Config {
         upstream_timeout: Duration::from_secs(30),
         dashboard_token: None,
         oidc: None,
+        users_file: None,
+        api_keys: paddock::config::ApiKeysConfig { file: std::path::PathBuf::from("/var/lib/paddock/api_keys.json"), master_key: None, dev_mode: false },
+        async_jobs_ttl: Duration::from_secs(600),
+        async_jobs_max: 512,
+        async_jobs_max_body_bytes: 16 * 1024 * 1024,
+        local_session_ttl_secs: 8 * 60 * 60,
     }
 }
 
@@ -116,7 +122,7 @@ fn get_request(uri: &str) -> Request<Body> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn passthrough_forwards_response_headers_and_strips_host() {
     let addr = spawn_mock().await;
-    let state = Arc::new(AppState::new(test_config(addr)));
+    let state = Arc::new(AppState::new(test_config(addr)).unwrap());
     let app = build_router(state);
 
     let request = Request::builder()
@@ -164,7 +170,7 @@ async fn passthrough_forwards_response_headers_and_strips_host() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn passthrough_blocks_destructive_admin_endpoints_by_default() {
     let addr = spawn_mock().await;
-    let state = Arc::new(AppState::new(test_config(addr)));
+    let state = Arc::new(AppState::new(test_config(addr)).unwrap());
     let app = build_router(state);
 
     for (method, uri) in [
@@ -192,7 +198,7 @@ async fn passthrough_blocks_destructive_admin_endpoints_by_default() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn queued_inference_rejects_overly_long_or_empty_model_names() {
     let addr = spawn_mock().await;
-    let state = Arc::new(AppState::new(test_config(addr)));
+    let state = Arc::new(AppState::new(test_config(addr)).unwrap());
     let app = build_router(state.clone());
 
     let long_model = "m".repeat(300);
@@ -216,7 +222,7 @@ async fn queued_inference_rejects_overly_long_or_empty_model_names() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn queued_request_forwards_headers_and_marks_response() {
     let addr = spawn_mock().await;
-    let state = Arc::new(AppState::new(test_config(addr)));
+    let state = Arc::new(AppState::new(test_config(addr)).unwrap());
     let app = build_router(state);
 
     let payload = json!({ "model": "test", "messages": [] }).to_string();
@@ -255,7 +261,7 @@ async fn queued_request_forwards_headers_and_marks_response() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn health_is_always_ok_and_ready_reports_upstream() {
     let addr = spawn_mock().await;
-    let state = Arc::new(AppState::new(test_config(addr)));
+    let state = Arc::new(AppState::new(test_config(addr)).unwrap());
     let app = build_router(state);
 
     let (status, _headers, body) = send(app.clone(), get_request("/health")).await;
@@ -286,7 +292,7 @@ async fn readiness_is_503_when_upstream_is_unreachable() {
     let dead_addr = listener.local_addr().expect("listener address");
     drop(listener);
 
-    let state = Arc::new(AppState::new(test_config(dead_addr)));
+    let state = Arc::new(AppState::new(test_config(dead_addr)).unwrap());
     let app = build_router(state);
 
     let (status, _headers, body) = send(app.clone(), get_request("/health")).await;
@@ -304,7 +310,7 @@ async fn readiness_is_503_when_upstream_is_unreachable() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn metrics_reports_counters_and_label_escapes() {
     let addr = spawn_mock().await;
-    let state = Arc::new(AppState::new(test_config(addr)));
+    let state = Arc::new(AppState::new(test_config(addr)).unwrap());
     let app = build_router(state);
 
     let payload = json!({ "model": "test\nmodel", "messages": [] }).to_string();
