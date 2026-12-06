@@ -10,6 +10,8 @@ plans for what to actually do.
 | [api-keys-plan.md](api-keys-plan.md) | Per-user API keys (mint/validate/revoke, encrypted at rest) | `docs/api-keys-plan.md` |
 | [async-jobs-plan.md](async-jobs-plan.md) | Async inference jobs (submit/disconnect/retrieve by token) | `docs/async-jobs-plan.md` |
 | [user-model-plan.md](user-model-plan.md) | Per-route RBAC, users API, audit logging | `docs/user-model-plan.md` |
+| [persistent-async-jobs-plan.md](persistent-async-jobs-plan.md) | **Design pass (2026-12-04)** — persistence for async jobs: resolved jobs only, per-job files, opt-in | `docs/plans/phase-3-plan.md` §3.4 |
+| [async-streaming-plan.md](async-streaming-plan.md) | **Design pass (2026-12-04)** — streaming retrieval: opt-in at submit, body spools to disk, replay semantics | `docs/plans/phase-3-plan.md` §3.6 |
 
 ## Recommended order
 

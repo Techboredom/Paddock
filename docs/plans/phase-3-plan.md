@@ -73,7 +73,7 @@ semantics, and lockout transitions in `tests/ratelimit.rs`.
 - Audit writes never panic; failures fall back to a stdout warning.
 **Size:** medium. **Risk:** low — bounded, opt-in, and unprivileged.
 
-### 3.4 Persistent async job storage
+### 3.4 Persistent async job storage — **design pass done (2026-12-04)**
 
 **Why deferred:** async-jobs plan §9 — restart → 404 is the documented
 contract (consistent with sessions and metrics).
@@ -86,6 +86,11 @@ contract (consistent with sessions and metrics).
 **Size:** large (architectural). **Risk:** medium-high — changes the
 "crash-losing by design" contract; needs a dedicated design pass, not an
 item to squeeze in.
+**Design pass:** `docs/plans/persistent-async-jobs-plan.md` (2026-12-04).
+Key decisions: resolved jobs only; per-job files in a directory (not a single
+JSON file); TTL from created_at_iso across restart; corrupt files skipped (not
+failed-fast); opt-in via `PADDOCK_ASYNC_JOBS_STORAGE`. Not implemented —
+pending approval.
 
 ### 3.5 Async job cheap polling — **shipped (2026-12-04)**
 
@@ -96,7 +101,7 @@ explicit `status` value → `400`. The owner-binding rule applies unchanged
 (owner mismatch or anonymous caller on an owner-bound job → 404).
 **Size:** small. **Risk:** low.
 
-### 3.6 Async streaming
+### 3.6 Async streaming — **design pass done (2026-12-04)**
 
 **Why deferred:** async-jobs plan §2 non-goals and §4 (buffered full body
 by design); open question on stored-SSE replay.
@@ -106,6 +111,14 @@ responses don't exhaust memory or the 16 MiB cap.
 **Size:** large (contract change: retrieval response shape, TTL bounds,
 cap semantics). **Risk:** medium — changes the client contract; keep the
 buffered path as the default and make streaming opt-in.
+**Design pass:** `docs/plans/async-streaming-plan.md` (2026-12-04). Key
+decisions: opt-in at submit via `POST /v1/jobs?stream=1`; requires the 3.4
+persistence store (`PADDOCK_ASYNC_JOBS_STORAGE`) — body spools to disk;
+client retrieval replays the body verbatim (`text/event-stream` passthrough,
+no SSE re-wrapping); headers `X-Paddock-Upstream-Status` /
+`X-Paddock-Job-Id`; new knob `PADDOCK_ASYNC_JOBS_STREAM_MAX_BODY_BYTES`
+(default 128 MiB); buffered path unchanged. Not implemented — pending
+approval.
 
 ### 3.7 Per-user tracking: owner-side counters + decay — **shipped (2026-12-04)**
 
@@ -175,11 +188,14 @@ heuristic was acceptable for phase 1 but was a heuristic.
 5. ~~3.9 Per-user eviction policy~~ ✅ shipped 2026-12-04
 6. ~~3.3 Audit log file destination~~ ✅ shipped 2026-12-04
 7. ~~3.2 Rate limiting / lockout~~ ✅ shipped 2026-12-04
-8. **3.4 Persistent async job storage** — architectural; needs its own plan.
-9. **3.6 Async streaming** — contract change; needs its own plan.
+8. **3.4 Persistent async job storage** — design pass done (2026-12-04):
+   `docs/plans/persistent-async-jobs-plan.md`; pending approval.
+9. **3.6 Async streaming** — design pass done (2026-12-04):
+   `docs/plans/async-streaming-plan.md`; pending approval.
 
-Items 8 and 9 are explicitly gated: do not start them without a design
-pass. Everything else is small to medium.
+Both are gated on their design passes, now written. Nothing ships until the
+design is approved; implementation starts only after explicit approval.
+Everything else is small to medium.
 
 ## Conventions for phase 3
 
