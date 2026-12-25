@@ -13,9 +13,20 @@ data:
   PADDOCK_LISTEN: "0.0.0.0:8080"
   PADDOCK_GLOBAL_CONCURRENCY: "4"
   PADDOCK_MODEL_CONCURRENCY: "1"
+  # Optional per-backend concurrency overrides (fall back to PADDOCK_MODEL_CONCURRENCY):
+  # PADDOCK_OLLAMA_CONCURRENCY: "1"
+  # PADDOCK_VLLM_CONCURRENCY: "8"
+  # PADDOCK_CPP_CONCURRENCY: "2"
   PADDOCK_MAX_QUEUE_PER_MODEL: "32"
   PADDOCK_QUEUE_WAIT_TIMEOUT_SECS: "120"
+  # Idle/read timeout between streaming chunks (and TTFT):
   PADDOCK_UPSTREAM_TIMEOUT_SECS: "600"
+  # Optional hard total duration cap per upstream request (unset/0 = unlimited):
+  # PADDOCK_UPSTREAM_MAX_DURATION_SECS: "0"
+  # Set to "true" to reject unauthenticated inference requests with 401:
+  # PADDOCK_REQUIRE_INFERENCE_AUTH: "false"
+  # Aggregate in-memory byte cap across all stored async jobs (keeps pod under memory limits):
+  PADDOCK_ASYNC_JOBS_MAX_TOTAL_BYTES: "134217728"
   # Backends (at least one of the following, and Ollama optional):
   # OLLAMA_URL: "http://your-ollama-host:11434"
   # PADDOCK_VLLM_URL: "http://your-vllm-host:8000"

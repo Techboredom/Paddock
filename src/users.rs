@@ -147,9 +147,8 @@ impl UsersFile {
     }
 
     /// Creates a new user. Validates id/role/password, hashes the password
-    /// with argon2id, persists the file, and returns the new record (with
-    /// the hash — the store is the only place the hash lives; it is never
-    /// included in API responses).
+    /// with argon2id (outside the mutex), persists before committing to
+    /// memory, and returns the new record.
     pub fn create(
         &self,
         id: &str,
@@ -161,18 +160,8 @@ impl UsersFile {
         validate_role(role)?;
         validate_password(password)?;
 
-        let mut guard = self
-            .users
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        if guard.iter().any(|u| u.id == id) {
-            bail!("user '{id}' already exists");
-        }
-        let salt = SaltString::generate(&mut OsRng);
-        let hash = Argon2::default()
-            .hash_password(password.as_bytes(), &salt)
-            .context("failed to hash password")?
-            .to_string();
+        // Hash outside the mutex so slow Argon2id work never blocks reads.
+        let hash = hash_password(password)?;
         let record = UserRecord {
             id: id.to_string(),
             role: role.to_string(),
@@ -180,13 +169,52 @@ impl UsersFile {
             created_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
             created_by: created_by.to_string(),
         };
-        guard.push(record.clone());
-        self.save_locked(&guard)?;
+
+        let mut guard = self
+            .users
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if guard.iter().any(|u| u.id == id) {
+            bail!("user '{id}' already exists");
+        }
+        let mut candidate = guard.clone();
+        candidate.push(record.clone());
+        self.save_locked(&candidate)?;
+        *guard = candidate;
         Ok(record)
     }
 
-    /// Changes a user's role (keeps the password). A no-op when the role is
-    /// unchanged.
+    /// Atomically creates the first admin user during bootstrap. Fails if any
+    /// user already exists (checked under the mutex, closing the setup TOCTOU
+    /// race).
+    pub fn create_first_admin(&self, id: &str, password: &str) -> Result<UserRecord> {
+        validate_id(id)?;
+        validate_password(password)?;
+
+        let hash = hash_password(password)?;
+        let record = UserRecord {
+            id: id.to_string(),
+            role: "admin".to_string(),
+            password_hash: hash,
+            created_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            created_by: id.to_string(),
+        };
+
+        let mut guard = self
+            .users
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if !guard.is_empty() {
+            bail!("setup already completed");
+        }
+        let candidate = vec![record.clone()];
+        self.save_locked(&candidate)?;
+        *guard = candidate;
+        Ok(record)
+    }
+
+    /// Changes a user's role (keeps the password). Enforces the last-admin
+    /// invariant atomically under the mutex and persists before committing.
     pub fn update_role(&self, id: &str, role: &str) -> Result<UserRecord> {
         validate_role(role)?;
         let mut guard = self
@@ -200,13 +228,41 @@ impl UsersFile {
         if guard[idx].role == role {
             return Ok(guard[idx].clone());
         }
-        guard[idx].role = role.to_string();
-        self.save_locked(&guard)?;
+        if guard[idx].role == "admin" && role != "admin" {
+            let admins = guard.iter().filter(|u| u.role == "admin").count();
+            if admins <= 1 {
+                bail!("cannot demote the last admin");
+            }
+        }
+        let mut candidate = guard.clone();
+        candidate[idx].role = role.to_string();
+        self.save_locked(&candidate)?;
+        *guard = candidate;
         Ok(guard[idx].clone())
     }
 
-    /// Removes a user and persists. The caller owns the last-admin
-    /// invariant (reload `self.list()` before calling).
+    /// Changes a user's password. Hashes outside the mutex and persists before
+    /// committing to memory.
+    pub fn update_password(&self, id: &str, new_password: &str) -> Result<UserRecord> {
+        validate_password(new_password)?;
+        let hash = hash_password(new_password)?;
+        let mut guard = self
+            .users
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let idx = guard
+            .iter()
+            .position(|u| u.id == id)
+            .with_context(|| format!("user '{id}' not found"))?;
+        let mut candidate = guard.clone();
+        candidate[idx].password_hash = hash;
+        self.save_locked(&candidate)?;
+        *guard = candidate;
+        Ok(guard[idx].clone())
+    }
+
+    /// Removes a user and persists. Enforces the last-admin invariant
+    /// atomically under the mutex and persists before committing.
     pub fn delete(&self, id: &str) -> Result<UserRecord> {
         let mut guard = self
             .users
@@ -216,8 +272,16 @@ impl UsersFile {
             .iter()
             .position(|u| u.id == id)
             .with_context(|| format!("user '{id}' not found"))?;
-        let removed = guard.remove(idx);
-        self.save_locked(&guard)?;
+        if guard[idx].role == "admin" {
+            let admins = guard.iter().filter(|u| u.role == "admin").count();
+            if admins <= 1 {
+                bail!("cannot delete the last admin");
+            }
+        }
+        let mut candidate = guard.clone();
+        let removed = candidate.remove(idx);
+        self.save_locked(&candidate)?;
+        *guard = candidate;
         Ok(removed)
     }
 
@@ -266,20 +330,31 @@ impl UsersFile {
             .count()
     }
 
-    /// Persists the given user list atomically. Writes a temp file in the
-    /// same directory, fsyncs, renames over the target, and enforces mode
-    /// `0600`.
+    /// Persists the given user list atomically. Writes a unique temp file in
+    /// the same directory with mode `0600`, fsyncs, and renames over the target.
     fn save_locked(&self, users: &[UserRecord]) -> Result<()> {
         let raw = serde_json::to_string_pretty(&UsersFileDisk {
             version: 1,
             users: users.to_vec(),
         })?;
-        let tmp = self.path.with_extension("json.tmp");
-        {
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
+        let mut suffix_bytes = [0u8; 4];
+        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut suffix_bytes);
+        let suffix = hex::encode(suffix_bytes);
+        let file_name = self
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("users.json");
+        let tmp = self.path.with_file_name(format!(".{file_name}.{suffix}.tmp"));
+        let write_res = (|| -> Result<()> {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts
                 .open(&tmp)
                 .with_context(|| format!("failed to open {}", tmp.display()))?;
             use std::io::Write;
@@ -287,19 +362,19 @@ impl UsersFile {
                 .with_context(|| format!("failed to write {}", tmp.display()))?;
             file.sync_all()
                 .with_context(|| format!("failed to fsync {}", tmp.display()))?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
+        if let Err(err) = std::fs::rename(&tmp, &self.path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err)
+                .with_context(|| format!("failed to rename {} into place", tmp.display()));
         }
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
-                .with_context(|| format!("failed to chmod 0600 {}", tmp.display()))?;
-        }
-        std::fs::rename(&tmp, &self.path)
-            .with_context(|| format!("failed to rename {} into place", tmp.display()))?;
-        #[cfg(unix)]
-        {
-            // Rename copies the tmp file's permissions, but belt-and-braces:
-            // ensure the target itself is 0600.
             use std::os::unix::fs::PermissionsExt;
             let meta = std::fs::metadata(&self.path)?;
             if meta.permissions().mode() & 0o777 != 0o600 {
@@ -308,6 +383,15 @@ impl UsersFile {
         }
         Ok(())
     }
+}
+
+fn hash_password(password: &str) -> Result<String> {
+    let salt = SaltString::generate(&mut OsRng);
+    let hash = Argon2::default()
+        .hash_password(password.as_bytes(), &salt)
+        .context("failed to hash password")?
+        .to_string();
+    Ok(hash)
 }
 
 fn validate_id(id: &str) -> Result<()> {

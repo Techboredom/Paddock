@@ -56,11 +56,20 @@ impl Audit {
         self.rotate_if_needed()?;
         let mut opts = OpenOptions::new();
         opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
         let mut file = opts.open(&self.path)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(0o600));
+            if let Ok(meta) = file.metadata() {
+                if meta.permissions().mode() & 0o777 != 0o600 {
+                    let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(0o600));
+                }
+            }
         }
         writeln!(file, "{}", serde_json::to_string(line)?)?;
         file.flush()?;

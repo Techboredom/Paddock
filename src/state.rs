@@ -218,6 +218,7 @@ impl Metrics {
         }
         user_entry.prompt += prompt;
         user_entry.completion += completion;
+        touch_last_active(user_entry);
     }
 
     /// `(prompt_total, completion_total, per-(backend, model) totals)`.
@@ -307,7 +308,7 @@ impl Metrics {
             b_special
                 .cmp(&a_special)
                 .then(b.requests.cmp(&a.requests))
-                .then(a_subject.to_lowercase().as_str().cmp(b_subject.to_lowercase().as_str()))
+                .then_with(|| cmp_ignore_ascii_case(a_subject, b_subject))
         });
         out
     }
@@ -331,10 +332,26 @@ impl Default for Metrics {
     }
 }
 
+fn cmp_ignore_ascii_case(a: &str, b: &str) -> std::cmp::Ordering {
+    for (ab, bb) in a.bytes().zip(b.bytes()) {
+        let ord = ab.to_ascii_lowercase().cmp(&bb.to_ascii_lowercase());
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
 /// Shared application state: backends, concurrency limits, per-(backend,
 /// model) queues, and metrics.
 pub struct AppState {
     pub upstream: Client,
+    /// Optional hard total duration ceiling per upstream request.
+    pub upstream_max_duration: Option<Duration>,
+    /// Allow unauthenticated mutating Ollama management passthrough endpoints.
+    pub allow_admin_passthrough: bool,
+    /// Require authentication (API key, session, or break-glass) on inference endpoints.
+    pub require_inference_auth: bool,
     /// The default (Ollama) backend, acting as a catch-all for models not
     /// explicitly listed for a named backend. `None` when `OLLAMA_URL` is
     /// unset — Ollama is optional.
@@ -379,11 +396,13 @@ pub struct AppState {
 impl AppState {
     pub fn new(cfg: Config) -> Result<Self> {
         let upstream = Client::builder()
-            .timeout(cfg.upstream_timeout)
+            .read_timeout(cfg.upstream_timeout)
             .connect_timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("http client builds with valid config");
 
+        let default_concurrency = cfg.model_concurrency.max(1);
         let default_backend = cfg.upstream_url.as_ref().map(|url| {
             Arc::new(Backend {
                 name: "ollama".to_string(),
@@ -392,6 +411,7 @@ impl AppState {
                 catch_all: true,
                 native_paths: true,
                 probe_path: "/api/version",
+                model_concurrency: cfg.ollama_concurrency.unwrap_or(default_concurrency).max(1),
             })
         });
         let mut named_backends = Vec::new();
@@ -403,6 +423,7 @@ impl AppState {
                 catch_all: false,
                 native_paths: false,
                 probe_path: "/v1/models",
+                model_concurrency: cfg.vllm_concurrency.unwrap_or(default_concurrency).max(1),
             }));
         }
         if let Some(url) = &cfg.cpp_url {
@@ -413,16 +434,20 @@ impl AppState {
                 catch_all: false,
                 native_paths: false,
                 probe_path: "/v1/models",
+                model_concurrency: cfg.cpp_concurrency.unwrap_or(default_concurrency).max(1),
             }));
         }
 
         let global_sem = Arc::new(Semaphore::new(cfg.global_concurrency.max(1)));
         Ok(Self {
             upstream,
+            upstream_max_duration: cfg.upstream_max_duration,
+            allow_admin_passthrough: cfg.allow_admin_passthrough,
+            require_inference_auth: cfg.require_inference_auth,
             default_backend,
             named_backends,
             global_sem,
-            model_concurrency: cfg.model_concurrency.max(1),
+            model_concurrency: default_concurrency,
             max_queue_per_model: cfg.max_queue_per_model.max(1),
             wait_timeout: cfg.wait_timeout,
             metrics: Arc::new(Metrics::default()),
@@ -434,7 +459,11 @@ impl AppState {
             sessions: crate::oidc::SessionStore::default(),
             users: load_users_store(&cfg)?,
             api_keys: load_api_keys_store(&cfg)?,
-            async_jobs: Arc::new(CompletedJobs::new(cfg.async_jobs_max, cfg.async_jobs_ttl)),
+            async_jobs: Arc::new(CompletedJobs::new(
+                cfg.async_jobs_max,
+                cfg.async_jobs_ttl,
+                cfg.async_jobs_max_total_bytes,
+            )),
             async_max_body_bytes: cfg.async_jobs_max_body_bytes,
             local_session_ttl_secs: cfg.local_session_ttl_secs,
             ratelimit: Arc::new(crate::ratelimit::RateLimiter::new()),
@@ -444,12 +473,33 @@ impl AppState {
         })
     }
 
-    /// Records one structured audit event (no-op when the audit sink is
-    /// unconfigured — `PADDOCK_AUDIT_FILE` unset).
+    /// Records one structured audit event synchronously (no-op when unset).
     pub fn audit(&self, kind: &str, fields: &[(&str, &str)]) {
         if let Some(audit) = &self.audit {
             audit.log(kind, fields);
         }
+    }
+
+    /// Records one structured audit event off the Tokio async worker pool
+    /// (`spawn_blocking`), awaiting completion so durability is guaranteed
+    /// before the HTTP response is sent.
+    pub async fn audit_async(&self, kind: &str, fields: &[(&str, &str)]) {
+        let Some(audit) = self.audit.as_ref().map(Arc::clone) else {
+            return;
+        };
+        let kind = kind.to_string();
+        let owned_fields: Vec<(String, String)> = fields
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        let _ = tokio::task::spawn_blocking(move || {
+            let borrowed: Vec<(&str, &str)> = owned_fields
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            audit.log(&kind, &borrowed);
+        })
+        .await;
     }
 
     /// Resolves the backend that should serve `model`.
@@ -525,7 +575,7 @@ impl AppState {
         let queue = Arc::new(ModelQueue::new(
             model.to_string(),
             backend.name.clone(),
-            self.model_concurrency,
+            backend.model_concurrency.max(1),
         ));
         spawn_dispatcher(Arc::clone(self), Arc::clone(&queue));
         models.insert(key, Arc::clone(&queue));
@@ -540,7 +590,7 @@ impl AppState {
         let queue = Arc::new(ModelQueue::new(
             model.to_string(),
             backend.name.clone(),
-            self.model_concurrency,
+            backend.model_concurrency.max(1),
         ));
         spawn_dispatcher(Arc::clone(self), Arc::clone(&queue));
         queue

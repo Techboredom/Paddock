@@ -90,6 +90,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/chat/completions", post(proxy::queued_inference))
         .route("/v1/completions", post(proxy::queued_inference))
         .route("/v1/embeddings", post(proxy::queued_inference))
+        .route("/v1/responses", post(proxy::queued_inference))
+        .route("/v1/models", get(proxy::models_list))
+        .route("/v1/models/{*id}", get(proxy::model_get))
         .route("/v1/jobs", post(async_jobs::submit_job))
         .route("/v1/jobs/{token}", get(async_jobs::get_job).delete(async_jobs::delete_job))
         .fallback(proxy::passthrough)
@@ -101,12 +104,16 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/dashboard/login",
             get(auth::login_page).post(auth::login_submit),
         )
+        .route("/dashboard/logged-out", get(auth::logged_out_page))
         .route("/dashboard/auth/login", get(oidc::oidc_login))
         .route("/dashboard/auth/callback", get(oidc::oidc_callback))
         .route(
             "/dashboard/auth/logout",
             get(oidc::oidc_logout).post(oidc::oidc_logout),
         )
+        .route("/dashboard/api/me", get(dashboard::me))
+        .route("/dashboard/api/me/password", post(dashboard::me_change_password))
+        .route("/dashboard/api/backends", get(dashboard::backends_status))
         .route("/dashboard/api/queues", get(dashboard::queues))
         .route("/dashboard/api/jobs", get(dashboard::jobs))
         .route("/dashboard/api/jobs/{id}", delete(dashboard::cancel_job))
@@ -122,6 +129,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/dashboard/api/users/{id}",
             patch(dashboard::users_update).delete(dashboard::users_remove),
+        )
+        .route(
+            "/dashboard/api/users/{id}/password",
+            post(dashboard::users_reset_password),
         )
         .route(
             "/dashboard/api/keys",

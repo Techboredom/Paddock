@@ -85,6 +85,15 @@ spec:
           volumeMounts:
             - name: tmp
               mountPath: /tmp
+            # Uncomment when persisting local users (PADDOCK_USERS_FILE),
+            # encrypted API keys (PADDOCK_KEYS_FILE), or audit logs
+            # (PADDOCK_AUDIT_FILE) under /var/lib/paddock with
+            # readOnlyRootFilesystem: true.
+            # - name: paddock-data
+            #   mountPath: /var/lib/paddock
       volumes:
         - name: tmp
           emptyDir: {}
+        # - name: paddock-data
+        #   persistentVolumeClaim:
+        #     claimName: paddock-data

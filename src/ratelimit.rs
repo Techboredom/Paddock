@@ -69,6 +69,18 @@ impl RateLimiter {
     /// NOW locked out (past the failure threshold).
     pub fn record_failure(&self, key: &str, now: Instant) -> Option<u64> {
         let mut map = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if !map.contains_key(key) && map.len() >= MAX_KEYS {
+            map.retain(|_, state| {
+                state
+                    .window_start
+                    .map(|t| now.duration_since(t) < FAILURE_WINDOW.max(REQUEST_WINDOW))
+                    .unwrap_or(false)
+                    || state.locked_until.map(|t| t > now).unwrap_or(false)
+            });
+            if map.len() >= MAX_KEYS {
+                return None;
+            }
+        }
         let state = map.entry(key.to_string()).or_default();
         // Start a fresh window when the previous one expired.
         if state

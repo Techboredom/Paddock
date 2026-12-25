@@ -40,14 +40,17 @@ const TOKEN_COOKIE_MAX_AGE: u64 = 8 * 60 * 60;
 pub(crate) const LOGIN_PATH: &str = "/dashboard/login";
 /// The public one-time setup page (local mode only, bootstrap).
 pub(crate) const SETUP_PATH: &str = "/dashboard/setup";
+/// Public signed-out confirmation page (prevents OIDC auto-relogin loop).
+pub(crate) const LOGGED_OUT_PATH: &str = "/dashboard/logged-out";
 
 /// The cookie used for server-minted sessions. Shared between OIDC and local password logins.
 use crate::oidc::SESSION_COOKIE;
-/// Public paths: the login page, the setup page and the OIDC flow paths.
+/// Public paths: the login page, the setup page, signed-out page, and OIDC flow paths.
 /// These are what the auth middleware lets through unauthenticated.
-pub(crate) const PUBLIC_PATHS: [&str; 5] = [
+pub(crate) const PUBLIC_PATHS: [&str; 6] = [
     LOGIN_PATH,
     SETUP_PATH,
+    LOGGED_OUT_PATH,
     "/dashboard/auth/login",
     "/dashboard/auth/callback",
     "/dashboard/auth/logout",
@@ -119,10 +122,13 @@ fn required_role(path: &str, method: &Method) -> Role {
     if path == "/dashboard" {
         return Role::Viewer;
     }
-    // Read-only scalars — viewer+.
+    // Read-only scalars, session introspection, self password change, and backend health — viewer+.
     if path == "/dashboard/api/queues"
         || path == "/dashboard/api/jobs"
         || path == "/dashboard/api/usage"
+        || path == "/dashboard/api/me"
+        || path == "/dashboard/api/me/password"
+        || path == "/dashboard/api/backends"
     {
         return Role::Viewer;
     }
@@ -281,6 +287,65 @@ fn rate_limited_html(retry_after: u64) -> Response {
         .expect("rate-limited response")
 }
 
+/// Attaches clickjacking, MIME-sniffing, referrer, and CSP headers to all
+/// `/dashboard*` responses.
+fn apply_dashboard_security_headers(mut response: Response) -> Response {
+    let headers = response.headers_mut();
+    headers.insert(
+        header::HeaderName::from_static("content-security-policy"),
+        header::HeaderValue::from_static(
+            "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+        ),
+    );
+    headers.insert(
+        header::HeaderName::from_static("x-frame-options"),
+        header::HeaderValue::from_static("DENY"),
+    );
+    headers.insert(
+        header::HeaderName::from_static("x-content-type-options"),
+        header::HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::HeaderName::from_static("referrer-policy"),
+        header::HeaderValue::from_static("no-referrer"),
+    );
+    response
+}
+
+/// Rejects cross-site or sibling-subdomain (`same-site`) state-changing browser
+/// requests against cookie-authenticated `/dashboard/api/*` endpoints.
+/// Non-browser / bearer-token clients without `Sec-Fetch-Site` or `Origin` are
+/// allowed through.
+fn is_csrf_rejected(method: &Method, headers: &HeaderMap) -> bool {
+    if matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) {
+        return false;
+    }
+    // Requests authenticated via Authorization: Bearer are not susceptible to
+    // ambient browser cookie CSRF.
+    if bearer_token(headers).is_some() {
+        return false;
+    }
+    if let Some(site) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
+        if !site.eq_ignore_ascii_case("same-origin") && !site.eq_ignore_ascii_case("none") {
+            return true;
+        }
+    }
+    if let (Some(origin), Some(host)) = (
+        headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()),
+        headers.get(header::HOST).and_then(|v| v.to_str().ok()),
+    ) {
+        let origin_host = origin
+            .strip_prefix("https://")
+            .or_else(|| origin.strip_prefix("http://"))
+            .map(|s| s.trim_end_matches('/'));
+        match origin_host {
+            Some(oh) if oh.eq_ignore_ascii_case(host.trim()) => {}
+            _ => return true,
+        }
+    }
+    false
+}
+
 /// Middleware guarding `/dashboard/*` (except the public login/auth paths).
 pub async fn require_dashboard_auth(
     State(state): State<Arc<AppState>>,
@@ -294,9 +359,19 @@ pub async fn require_dashboard_auth(
         return next.run(request).await;
     }
     if PUBLIC_PATHS.contains(&path.as_str()) {
-        return next.run(request).await;
+        return apply_dashboard_security_headers(next.run(request).await);
     }
     if let Some(role) = authenticated_role(&state, request.headers()) {
+        if path.starts_with("/dashboard/api/") && is_csrf_rejected(request.method(), request.headers()) {
+            tracing::warn!(path = %path, method = %request.method(), "rejected cross-origin dashboard mutation");
+            return apply_dashboard_security_headers(
+                (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({ "error": "cross-origin state-changing request rejected" })),
+                )
+                    .into_response(),
+            );
+        }
         let required = required_role(&path, request.method());
         if role < required {
             tracing::warn!(
@@ -305,22 +380,26 @@ pub async fn require_dashboard_auth(
                 actual = role.name(),
                 "dashboard role rejected"
             );
-            return (
-                StatusCode::FORBIDDEN,
-                Json(
-                    json!({ "error": format!("insufficient permissions: {} role required", required.name()) }),
-                ),
-            )
-                .into_response();
+            return apply_dashboard_security_headers(
+                (
+                    StatusCode::FORBIDDEN,
+                    Json(
+                        json!({ "error": format!("insufficient permissions: {} role required", required.name()) }),
+                    ),
+                )
+                    .into_response(),
+            );
         }
-        return next.run(request).await;
+        return apply_dashboard_security_headers(next.run(request).await);
     }
     if path.starts_with("/dashboard/api/") {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "dashboard authentication required" })),
-        )
-            .into_response();
+        return apply_dashboard_security_headers(
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "dashboard authentication required" })),
+            )
+                .into_response(),
+        );
     }
     // Browser traffic: send the user to the right page.
     let location = if state.oidc_runtime.is_some() {
@@ -331,11 +410,13 @@ pub async fn require_dashboard_auth(
     } else {
         LOGIN_PATH
     };
-    Response::builder()
-        .status(StatusCode::SEE_OTHER)
-        .header(header::LOCATION, location)
-        .body(Body::empty())
-        .expect("login redirect response")
+    apply_dashboard_security_headers(
+        Response::builder()
+            .status(StatusCode::SEE_OTHER)
+            .header(header::LOCATION, location)
+            .body(Body::empty())
+            .expect("login redirect response"),
+    )
 }
 
 fn redirect(location: &'static str) -> Response {
@@ -377,7 +458,7 @@ pub async fn login_page(State(state): State<Arc<AppState>>, headers: HeaderMap) 
         return Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
-            .body(Body::from(local_login_html(None)))
+            .body(Body::from(local_login_html(None, state.dashboard_token.is_some())))
             .expect("login page response");
     }
     if state.dashboard_token.is_none() {
@@ -389,6 +470,21 @@ pub async fn login_page(State(state): State<Arc<AppState>>, headers: HeaderMap) 
         .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
         .body(Body::from(login_html(None)))
         .expect("login page response")
+}
+
+/// Public signed-out confirmation page (used by OIDC logout to avoid an
+/// automatic re-login loop against an active IdP session).
+pub async fn logged_out_page(State(state): State<Arc<AppState>>) -> Response {
+    let login_href = if state.oidc_runtime.is_some() {
+        "/dashboard/auth/login"
+    } else {
+        LOGIN_PATH
+    };
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .body(Body::from(logged_out_html(login_href)))
+        .expect("logged out page response")
 }
 
 /// The one-time setup page: creates the first admin user from a fresh local
@@ -435,12 +531,18 @@ pub async fn setup_submit(
     }
     let id = form.username.unwrap_or_default().trim().to_string();
     let password = form.password.unwrap_or_default();
-    let result = users.create(&id, "admin", &password, &id);
+    let users_cloned = Arc::clone(users);
+    let result = tokio::task::spawn_blocking(move || users_cloned.create_first_admin(&id, &password))
+        .await
+        .map_err(|e| anyhow::anyhow!("setup worker panicked: {e}"))
+        .and_then(|r| r);
     match result {
         Ok(record) => {
             state.ratelimit.reset(&key);
             tracing::info!(user_id = %record.id, role = %record.role, "first admin created via setup page");
-            state.audit("setup_admin_created", &[("user_id", &record.id), ("role", &record.role)]);
+            state
+                .audit_async("setup_admin_created", &[("user_id", &record.id), ("role", &record.role)])
+                .await;
             let secure_attr = if should_use_secure_cookie(&state, &headers) {
                 "; Secure"
             } else {
@@ -460,6 +562,9 @@ pub async fn setup_submit(
         }
         Err(err) => {
             let msg = err.to_string();
+            if msg.contains("setup already completed") {
+                return not_found();
+            }
             tracing::warn!(error = %msg, "setup page failed");
             if let Some(retry_after) = state.ratelimit.record_failure(&key, Instant::now()) {
                 return rate_limited_html(retry_after);
@@ -480,8 +585,14 @@ pub async fn login_submit(
     client: ClientAddr,
     axum::Form(form): axum::Form<LoginForm>,
 ) -> Response {
+    // Allow browser break-glass token login even when local mode is enabled,
+    // whenever the caller submits `token` (and no username).
+    let break_glass_attempt = state.dashboard_token.is_some()
+        && form.token.as_deref().is_some_and(|t| !t.is_empty())
+        && form.username.as_deref().unwrap_or("").trim().is_empty();
+
     // Local-password login (local mode).
-    if local_mode(&state) {
+    if local_mode(&state) && !break_glass_attempt {
         let Some(users) = state.users.as_ref() else {
             return redirect("/dashboard");
         };
@@ -492,10 +603,19 @@ pub async fn login_submit(
         let username = form.username.unwrap_or_default();
         let password = form.password.unwrap_or_default();
         if !username.trim().is_empty() && !password.is_empty() {
-            if let Some(record) = users.verify_and_get(&username, &password) {
+            let users_cloned = Arc::clone(users);
+            let u = username.clone();
+            let p = password.clone();
+            let verified = tokio::task::spawn_blocking(move || users_cloned.verify_and_get(&u, &p))
+                .await
+                .ok()
+                .flatten();
+            if let Some(record) = verified {
                 state.ratelimit.reset(&key);
                 tracing::info!(user_id = %record.id, role = %record.role, "local login");
-                state.audit("local_login", &[("user_id", &record.id), ("role", &record.role)]);
+                state
+                    .audit_async("local_login", &[("user_id", &record.id), ("role", &record.role)])
+                    .await;
                 let secure_attr = if should_use_secure_cookie(&state, &headers) {
                     "; Secure"
                 } else {
@@ -514,17 +634,22 @@ pub async fn login_submit(
                     .expect("login success response");
             }
         }
-        state.audit("local_login_failed", &[("username", &username)]);
+        state
+            .audit_async("local_login_failed", &[("username", &username)])
+            .await;
         if let Some(retry_after) = state.ratelimit.record_failure(&key, Instant::now()) {
             return rate_limited_html(retry_after);
         }
         return Response::builder()
             .status(StatusCode::UNAUTHORIZED)
             .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
-            .body(Body::from(local_login_html(Some("Incorrect username or password."))))
+            .body(Body::from(local_login_html(
+                Some("Incorrect username or password."),
+                state.dashboard_token.is_some(),
+            )))
             .expect("login failure response");
     }
-    // Legacy shared-token path (break-glass) — unchanged behavior.
+    // Legacy shared-token path (break-glass).
     let Some(expected) = state.dashboard_token.as_ref() else {
         // No token configured — nothing to check; straight to the dashboard.
         return redirect("/dashboard");
@@ -539,7 +664,7 @@ pub async fn login_submit(
             .expect("login failure response");
     };
     if !constant_time_eq(&token, expected) {
-        state.audit("token_login_failed", &[]);
+        state.audit_async("token_login_failed", &[]).await;
     }
     if constant_time_eq(&token, expected) {
         let secure_attr = if should_use_secure_cookie(&state, &headers) {
@@ -613,14 +738,27 @@ fn login_html(error: Option<&'static str>) -> String {
     )
 }
 
-/// Local-password login page (local mode).
-fn local_login_html(error: Option<&str>) -> String {
+/// Local-password login page (local mode), with an optional break-glass token
+/// fallback when `PADDOCK_DASHBOARD_TOKEN` is also configured.
+fn local_login_html(error: Option<&str>, has_break_glass: bool) -> String {
     let error_html = match error {
         Some(message) => format!(
             r#"<div class="error-banner">{}</div>"#,
             escape_html(message)
         ),
         None => String::new(),
+    };
+    let break_glass_html = if has_break_glass {
+        r##"<details style="margin-top:20px;border-top:1px solid #21262d;padding-top:14px">
+    <summary style="cursor:pointer;color:#8b949e;font-size:13px">Break-glass token sign in</summary>
+    <form method="post" action="/dashboard/login" style="margin-top:12px">
+      <label for="token">Dashboard token</label>
+      <input id="token" name="token" type="password" autocomplete="off" required>
+      <button type="submit" style="background:#30363d">Sign in with token</button>
+    </form>
+  </details>"##
+    } else {
+        ""
     };
     format!(
         r##"<!DOCTYPE html>
@@ -656,6 +794,37 @@ fn local_login_html(error: Option<&str>) -> String {
     <input id="password" name="password" type="password" autocomplete="current-password" required>
     <button type="submit">Sign in</button>
   </form>
+  {break_glass_html}
+</main>
+</body>
+</html>"##
+    )
+}
+
+fn logged_out_html(login_href: &str) -> String {
+    format!(
+        r##"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Paddock signed out</title>
+<style>
+  :root {{ color-scheme: dark; }}
+  * {{ box-sizing: border-box; }}
+  body {{ margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0d1117; color: #e6edf3; display: flex; min-height: 100vh; align-items: center; justify-content: center; padding: 24px; }}
+  main {{ width: 100%; max-width: 420px; background: #161b22; border: 1px solid #21262d; border-radius: 16px; padding: 32px; text-align: center; }}
+  h1 {{ font-size: 22px; margin: 0 0 8px; }}
+  p {{ color: #8b949e; margin: 0 0 24px; font-size: 14px; }}
+  a {{ display: inline-block; background: #1f6feb; color: #fff; text-decoration: none; border-radius: 8px; padding: 10px 18px; font-size: 14px; font-weight: 600; }}
+  a:hover {{ background: #388bfd; }}
+</style>
+</head>
+<body>
+<main>
+  <h1>Signed out</h1>
+  <p>Your Paddock session has been cleared.</p>
+  <a href="{login_href}">Sign in again</a>
 </main>
 </body>
 </html>"##

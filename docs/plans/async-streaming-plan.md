@@ -159,8 +159,13 @@ Unchanged; removal of a streaming record also removes the spool file
 ## 7. Risks and open questions
 
 - **Open question 1 — total disk.** Worst case = cap × stream cap (64 GiB
-  at defaults). Mitigations are the knobs (lower cap/body); a
-  total-disk cap + LRU eviction is deliberately out of scope here.
+  at defaults). Consider adding a `PADDOCK_ASYNC_JOBS_STREAM_MAX_TOTAL_BYTES`
+  ceiling (mirroring the in-memory `PADDOCK_ASYNC_JOBS_MAX_TOTAL_BYTES` cap)
+  before enabling on bounded container PVCs.
+- **Review note — endpoint coverage.** `POST /v1/jobs` currently forwards only
+  to `/v1/chat/completions`. When implementing 3.6, consider an optional target
+  endpoint selector (e.g. `/v1/responses`, `/v1/completions`) so long reasoning
+  runs using the Responses API can opt into async streaming too.
 - **Open question 2 — resumable chunks (`Range` / `?offset=`)** — out of
   scope; document as a later item.
 - **Open question 3 — submit-time `stream` in the request body** — rejected:

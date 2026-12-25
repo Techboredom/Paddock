@@ -45,6 +45,7 @@ impl std::fmt::Debug for SharedResponseInner {
 enum SharedState {
     Pending,
     Completed(Response),
+    Taken,
     Aborted,
 }
 
@@ -53,6 +54,7 @@ impl std::fmt::Debug for SharedState {
         match self {
             SharedState::Pending => f.write_str("Pending"),
             SharedState::Completed(_) => f.write_str("Completed"),
+            SharedState::Taken => f.write_str("Taken"),
             SharedState::Aborted => f.write_str("Aborted"),
         }
     }
@@ -120,10 +122,9 @@ impl SharedResponse {
         }
     }
 
-    /// Awaits the response, taking it. The slot always completes: whoever
-    /// resolves the job sends a response exactly once. The slot has a single
-    /// waiter (the request handler).
-    pub(crate) async fn wait(self) -> Response {
+    /// Awaits the response, taking it. Returns `None` if the slot was aborted
+    /// or already taken.
+    pub(crate) async fn wait(self) -> Option<Response> {
         loop {
             let notified = self.inner.notify.notified();
             {
@@ -132,12 +133,16 @@ impl SharedResponse {
                     .state
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if let SharedState::Completed(_) = &*guard {
-                    if let SharedState::Completed(response) =
-                        std::mem::replace(&mut *guard, SharedState::Pending)
-                    {
-                        return response;
+                match &*guard {
+                    SharedState::Completed(_) => {
+                        if let SharedState::Completed(response) =
+                            std::mem::replace(&mut *guard, SharedState::Taken)
+                        {
+                            return Some(response);
+                        }
                     }
+                    SharedState::Aborted | SharedState::Taken => return None,
+                    SharedState::Pending => {}
                 }
             }
             notified.await;
@@ -407,11 +412,12 @@ pub fn spawn_dispatcher(state: Arc<AppState>, queue: Arc<ModelQueue>) {
                 continue;
             }
 
-            // Global cap first, then the per-model cap; both waits are
-            // deadline-bounded and also wake immediately if the job is
-            // cancelled by an admin or aborted by a client disconnect.
-            let global = tokio::select! {
-                res = tokio::time::timeout(remaining, state.global_sem.clone().acquire_owned()) => {
+            // Per-model cap first, then the global cap: acquiring the local
+            // per-model permit first ensures a busy model never hoards a
+            // global slot while blocked on its own concurrency cap, and the
+            // strict per-model → global ordering is deadlock-free.
+            let model = tokio::select! {
+                res = tokio::time::timeout(remaining, queue.sem.clone().acquire_owned()) => {
                     match res {
                         Ok(Ok(permit)) => permit,
                         _ => {
@@ -424,18 +430,18 @@ pub fn spawn_dispatcher(state: Arc<AppState>, queue: Arc<ModelQueue>) {
                 _ = job.respond.closed() => {
                     queue.dispatching.fetch_sub(1, Ordering::SeqCst);
                     state.take_pending(job.id);
-                    tracing::debug!(id = job.id, "job cancelled or client disconnected while waiting for global slot");
+                    tracing::debug!(id = job.id, "job cancelled or client disconnected while waiting for model slot");
                     continue;
                 }
             };
 
-            let remaining_model = job.deadline.saturating_duration_since(Instant::now());
-            let model = tokio::select! {
-                res = tokio::time::timeout(remaining_model, queue.sem.clone().acquire_owned()) => {
+            let remaining_global = job.deadline.saturating_duration_since(Instant::now());
+            let global = tokio::select! {
+                res = tokio::time::timeout(remaining_global, state.global_sem.clone().acquire_owned()) => {
                     match res {
                         Ok(Ok(permit)) => permit,
                         _ => {
-                            drop(global);
+                            drop(model);
                             queue.dispatching.fetch_sub(1, Ordering::SeqCst);
                             reject_wait_timeout(&state, job);
                             continue;
@@ -443,10 +449,10 @@ pub fn spawn_dispatcher(state: Arc<AppState>, queue: Arc<ModelQueue>) {
                     }
                 }
                 _ = job.respond.closed() => {
-                    drop(global);
+                    drop(model);
                     queue.dispatching.fetch_sub(1, Ordering::SeqCst);
                     state.take_pending(job.id);
-                    tracing::debug!(id = job.id, "job cancelled or client disconnected while waiting for model slot");
+                    tracing::debug!(id = job.id, "job cancelled or client disconnected while waiting for global slot");
                     continue;
                 }
             };
@@ -517,6 +523,9 @@ async fn forward(
 ) {
     let url = format!("{}{}", job.backend.base_url, job.path);
     let mut request = state.upstream.request(job.method, &url);
+    if let Some(max_duration) = state.upstream_max_duration {
+        request = request.timeout(max_duration);
+    }
     for (key, value) in &job.headers {
         request = request.header(key, value);
     }
@@ -616,8 +625,11 @@ where
         match Stream::poll_next(Pin::new(inner), cx) {
             Poll::Ready(Some(Ok(bytes))) => {
                 this.tail.extend_from_slice(&bytes);
-                if this.tail.len() > MAX_TAIL_BYTES {
-                    this.tail.drain(..this.tail.len() - MAX_TAIL_BYTES);
+                // Compact amortized O(1): only shift when the buffer exceeds 2×
+                // the retained window instead of shifting on every chunk.
+                if this.tail.len() > 2 * MAX_TAIL_BYTES {
+                    let drop_len = this.tail.len() - MAX_TAIL_BYTES;
+                    this.tail.drain(..drop_len);
                 }
                 Poll::Ready(Some(Ok(bytes)))
             }
@@ -669,32 +681,39 @@ pub(crate) fn parse_token_usage(tail: &[u8]) -> Option<(u64, u64)> {
 
     // Single JSON object (non-streaming responses).
     if let Ok(value) = serde_json::from_str::<serde_json::Value>(text.trim()) {
-        if let Some((prompt, completion)) = ollama_counts(&value) {
-            return Some((prompt, completion));
-        }
-        if let Some((prompt, completion)) = openai_counts(&value) {
-            return Some((prompt, completion));
+        if let Some(counts) = extract_usage_from_value(&value) {
+            return Some(counts);
         }
     }
 
     // Stream of single-line JSON objects (NDJSON / SSE-style `data:` lines).
     // Scan from the end: usage usually arrives in the final chunk.
     for line in text.lines().rev().map(str::trim).filter(|l| !l.is_empty()) {
-        let line = line.strip_prefix("data: ").unwrap_or(line);
-        if line == "[DONE]" {
+        let line = line.strip_prefix("data:").map(str::trim).unwrap_or(line);
+        if line == "[DONE]" || !line.starts_with('{') {
             continue;
         }
         let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
         };
-        if let Some((prompt, completion)) = ollama_counts(&value) {
-            return Some((prompt, completion));
-        }
-        if let Some((prompt, completion)) = openai_counts(&value) {
-            return Some((prompt, completion));
+        if let Some(counts) = extract_usage_from_value(&value) {
+            return Some(counts);
         }
     }
+
+    // Fallback for large (> MAX_TAIL_BYTES) non-streaming JSON responses whose
+    // leading bytes were truncated out of the tail buffer: look for the final
+    // `"usage": { ... }` object near the end of the payload.
+    if let Some(counts) = extract_truncated_usage_block(&text) {
+        return Some(counts);
+    }
     None
+}
+
+fn extract_usage_from_value(value: &serde_json::Value) -> Option<(u64, u64)> {
+    ollama_counts(value)
+        .or_else(|| openai_counts(value))
+        .or_else(|| openai_responses_counts(value))
 }
 
 /// Ollama native shape: `prompt_eval_count` + `eval_count`.
@@ -704,12 +723,74 @@ fn ollama_counts(value: &serde_json::Value) -> Option<(u64, u64)> {
     Some((prompt, completion))
 }
 
-/// OpenAI shape: `usage.prompt_tokens` + `usage.completion_tokens`.
+/// OpenAI Chat Completions shape: `usage.prompt_tokens` + `usage.completion_tokens`.
 fn openai_counts(value: &serde_json::Value) -> Option<(u64, u64)> {
     let usage = value.get("usage")?;
     let prompt = usage.get("prompt_tokens")?.as_u64()?;
     let completion = usage.get("completion_tokens")?.as_u64()?;
     Some((prompt, completion))
+}
+
+/// OpenAI Responses API shape: `usage.input_tokens` + `usage.output_tokens`,
+/// either top-level (non-streaming) or nested under `response.usage` (SSE
+/// `response.completed` event).
+fn openai_responses_counts(value: &serde_json::Value) -> Option<(u64, u64)> {
+    let usage = value
+        .get("usage")
+        .or_else(|| value.get("response").and_then(|r| r.get("usage")))?;
+    let input = usage.get("input_tokens")?.as_u64()?;
+    let output = usage.get("output_tokens")?.as_u64()?;
+    Some((input, output))
+}
+
+/// Best-effort extraction of `"usage": { ... }` from a truncated JSON tail.
+fn extract_truncated_usage_block(text: &str) -> Option<(u64, u64)> {
+    let pos = text.rfind("\"usage\"")?;
+    let rest = &text[pos + "\"usage\"".len()..];
+    let brace_start = rest.find('{')?;
+    let obj_slice = &rest[brace_start..];
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (idx, ch) in obj_slice.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    let candidate = &obj_slice[..=idx];
+                    if let Ok(usage) = serde_json::from_str::<serde_json::Value>(candidate) {
+                        if let (Some(p), Some(c)) = (
+                            usage.get("prompt_tokens").and_then(|v| v.as_u64()),
+                            usage.get("completion_tokens").and_then(|v| v.as_u64()),
+                        ) {
+                            return Some((p, c));
+                        }
+                        if let (Some(i), Some(o)) = (
+                            usage.get("input_tokens").and_then(|v| v.as_u64()),
+                            usage.get("output_tokens").and_then(|v| v.as_u64()),
+                        ) {
+                            return Some((i, o));
+                        }
+                    }
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -725,6 +806,7 @@ mod tests {
             catch_all: true,
             native_paths: true,
             probe_path: "/api/version",
+            model_concurrency: 1,
         })
     }
 

@@ -12,7 +12,9 @@ bursts into a predictable, bounded queue.
 ## How it works
 
 Every inference request (`POST /api/chat`, `POST /api/generate`,
-`POST /v1/chat/completions`, `POST /v1/completions`) is:
+`POST /api/embed`, `POST /api/embeddings`,
+`POST /v1/chat/completions`, `POST /v1/completions`, `POST /v1/embeddings`,
+`POST /v1/responses`) is:
 
 1. **Classified by model** — the `model` field of the JSON body picks the queue
    (and the backend it is routed to).
@@ -41,6 +43,9 @@ Paddock can serve requests across multiple model servers:
 | `POST /api/generate` | ✓ | ✗ (`400`) | ✗ (`400`) |
 | `POST /v1/chat/completions` | ✓ | ✓ | ✓ |
 | `POST /v1/completions` | ✓ | ✓ | ✓ |
+| `POST /v1/embeddings` | ✓ | ✓ | ✓ |
+| `POST /v1/responses` | ✓ | ✓ | ✓ |
+| `GET /v1/models`, `GET /v1/models/{id}` | ✓ | ✓ | ✓ |
 
 Routing is by the `model` field of the JSON body:
 
@@ -184,12 +189,10 @@ covered). It also supports manual runs (`workflow_dispatch`).
 Required repo configuration before the first run (Forgejo UI → Repo →
 Settings → Actions):
 
+- **Variables** `REGISTRY` (e.g. `registry.example.com:8443`) and `IMAGE_NAME`
+  (e.g. `registry.example.com:8443/paddock/paddock-server`).
 - **Secrets** `REGISTRY_USERNAME` and `REGISTRY_PASSWORD` — credentials for
   `docker login` (or an access token with push rights to the image).
-
-The registry host and image path are fixed in the workflow as plain `env:`
-defaults (`ctr.int.techboredom.com:8443` / `paddock/paddock-server`); edit
-`.forgejo/workflows/build.yml` to change them.
 
 Jobs run on the `docker` label and execute on the host (not inside a
 container), so the host needs node, the docker CLI, and access to the host's
@@ -215,10 +218,16 @@ Everything is configured via environment variables:
 | `PADDOCK_CPP_URL` | unset | Base URL of the llama.cpp backend (optional). |
 | `PADDOCK_CPP_MODELS` | unset | Comma-separated llama.cpp models to route to this backend. |
 | `PADDOCK_GLOBAL_CONCURRENCY` | `4` | Max requests in flight across all backends. |
-| `PADDOCK_MODEL_CONCURRENCY` | `1` | Max concurrent requests per model; the rest wait FIFO. |
+| `PADDOCK_MODEL_CONCURRENCY` | `1` | Default max concurrent requests per model; the rest wait FIFO. |
+| `PADDOCK_OLLAMA_CONCURRENCY` | unset | Optional per-model concurrency override for the Ollama backend (defaults to `PADDOCK_MODEL_CONCURRENCY`). |
+| `PADDOCK_VLLM_CONCURRENCY` | unset | Optional per-model concurrency override for the vLLM backend (defaults to `PADDOCK_MODEL_CONCURRENCY`). |
+| `PADDOCK_CPP_CONCURRENCY` | unset | Optional per-model concurrency override for the llama.cpp backend (defaults to `PADDOCK_MODEL_CONCURRENCY`). |
 | `PADDOCK_MAX_QUEUE_PER_MODEL` | `32` | Queue depth per (backend, model) before `503` backpressure. |
 | `PADDOCK_QUEUE_WAIT_TIMEOUT_SECS` | `120` | Max time a request may wait in the queue before `504`. |
-| `PADDOCK_UPSTREAM_TIMEOUT_SECS` | `600` | Hard deadline for a single backend request. |
+| `PADDOCK_UPSTREAM_TIMEOUT_SECS` | `600` | Idle/read timeout for upstream responses (covers TTFT and gaps between streaming chunks). |
+| `PADDOCK_UPSTREAM_MAX_DURATION_SECS` | unset (`0`) | Optional hard total duration cap for a single upstream request; unset/`0` allows streaming runs to continue indefinitely as long as chunks arrive within `PADDOCK_UPSTREAM_TIMEOUT_SECS`. |
+| `PADDOCK_REQUIRE_INFERENCE_AUTH` | `false` | When `true`/`1`, inference and `/v1/models` endpoints reject unauthenticated callers with `401` instead of attributing them to `anonymous`. |
+| `PADDOCK_ALLOW_ADMIN_PASSTHROUGH` | `false` | When `true`/`1`, allows mutating Ollama management passthrough routes (`/api/pull`, `/api/delete`, …) without dashboard operator/admin auth. |
 | `PADDOCK_DASHBOARD_TOKEN` | unset | Token required to reach the dashboard and its API (`/dashboard`, `/dashboard/api/*`). **At least 16 characters** (`A-Za-z0-9_-` only); unset = dashboard is unauthenticated. |
 | `PADDOCK_OIDC_ISSUER_URL` | unset | OIDC provider URL (e.g. `https://keycloak.example.com/realms/paddock`). Enabled when set. |
 | `PADDOCK_OIDC_CLIENT_ID` | unset | OIDC client id. Required when OIDC is enabled. |
@@ -239,12 +248,14 @@ Everything is configured via environment variables:
 | `PADDOCK_ASYNC_JOBS_TTL_SECS` | `600` | How long a stored async job stays retrievable (after which it returns 404). |
 | `PADDOCK_ASYNC_JOBS_MAX` | `512` | Max stored async jobs; the oldest are evicted beyond this. |
 | `PADDOCK_ASYNC_JOBS_MAX_BODY_BYTES` | `16777216` (16 MiB) | Hard cap on the buffered body per async job; larger responses are stored as a 502-style error envelope. |
+| `PADDOCK_ASYNC_JOBS_MAX_TOTAL_BYTES` | `134217728` (128 MiB) | Aggregate in-memory byte cap across all stored async job responses; oldest completed/failed responses are evicted first when exceeded. |
 | `RUST_LOG` | `info,paddock=debug` | Log filter (e.g. `debug`, `paddock=trace`). |
 
 The legacy `PADDOK_*` spellings are still honored (with a warning logged) for
 backwards compatibility; prefer the `PADDOCK_*` names. `PADDOCK_UPSTREAM_TIMEOUT_SECS`
-bounds the whole upstream request, including the streaming body — long-running
-`stream: true` generations are cut off at that limit.
+is an idle/read timeout (TTFT + gap between streaming chunks), so long reasoning
+streams stay alive while tokens keep flowing; set `PADDOCK_UPSTREAM_MAX_DURATION_SECS`
+if you also want a hard total-duration ceiling.
 
 ## Async jobs
 
@@ -494,8 +505,9 @@ The integration tests in `tests/queueing.rs` spin up a mock Ollama and assert:
   there, or it goes to the default Ollama backend. Non-inference endpoints
   (`/api/tags`, `/api/pull`, …) are Ollama-specific and always forward to the
   default backend; when no Ollama backend is configured they return `503`.
-- All backends are reached over plain HTTP (no TLS). Fine for local/LAN use; put
-  Paddock behind a TLS-terminating proxy if you expose it further.
+- Inbound client connections are served over plain HTTP (no TLS termination);
+  put Paddock behind a TLS-terminating proxy if you expose it beyond a LAN.
+  Outbound upstream/OIDC requests support both `http://` and `https://` via `rustls`.
 - Request bodies are buffered in memory (bounded to 64 MB) — inference payloads are
   small JSON, so this is not an issue in practice.
 - Queues are in-memory: restarting Paddock drops waiting requests.

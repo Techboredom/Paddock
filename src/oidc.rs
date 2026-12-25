@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use axum::body::Body;
 use axum::extract::{Query, State};
 use axum::http::{header, HeaderMap, Method, StatusCode};
@@ -177,6 +177,24 @@ impl SessionStore {
         before - map.len()
     }
 
+    /// Updates the role on every active session minted for `subject` so role
+    /// changes (especially downgrades) take effect immediately rather than
+    /// waiting for session TTL expiry. Returns the number updated.
+    pub(crate) fn update_role_by_subject(&self, subject: &str, new_role: &str) -> usize {
+        let mut map = self
+            .map
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut count = 0;
+        for session in map.values_mut() {
+            if session.subject == subject {
+                session.role = new_role.to_string();
+                count += 1;
+            }
+        }
+        count
+    }
+
     /// Live count of sessions minted by `subject`.
     pub(crate) fn active_count_for(&self, subject: &str) -> usize {
         let map = self.map.lock().unwrap_or_else(|p| p.into_inner());
@@ -201,19 +219,32 @@ impl SessionStore {
     }
 }
 
-/// The OIDC runtime: the configured client plus a short-TTL cache of the
-/// discovery document, because the JWKS fetch is two round-trips.
+/// The OIDC runtime: the configured client, a reusable timeout-bounded HTTP
+/// client, and a short-TTL cache of the discovery document (JWKS fetch is two
+/// round-trips).
 pub(crate) struct OidcRuntime {
     pub config: OidcConfig,
+    http_client: reqwest::Client,
     cache: Mutex<Option<(CoreProviderMetadata, Instant)>>,
 }
 
 impl OidcRuntime {
     pub(crate) fn new(config: OidcConfig) -> Self {
+        let http_client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("OIDC HTTP client builds with valid static config");
         Self {
             config,
+            http_client,
             cache: Mutex::new(None),
         }
+    }
+
+    pub(crate) fn http_client(&self) -> &reqwest::Client {
+        &self.http_client
     }
 
     /// Fetches (or returns the cached) discovery document.
@@ -232,8 +263,7 @@ impl OidcRuntime {
         }
         let issuer_url = IssuerUrl::new(self.config.issuer_url.clone())
             .map_err(|e| anyhow::anyhow!("invalid PADDOCK_OIDC_ISSUER_URL: {e}"))?;
-        let http_client = oidc_reqwest_client()?;
-        let metadata = CoreProviderMetadata::discover_async(issuer_url, &http_client)
+        let metadata = CoreProviderMetadata::discover_async(issuer_url, &self.http_client)
             .await
             .map_err(|e| anyhow::anyhow!("OIDC discovery failed: {e}"))?;
         {
@@ -259,15 +289,6 @@ impl OidcRuntime {
                 .set_redirect_uri(redirect_uri),
         )
     }
-}
-
-/// Builds the HTTP client used for OIDC discovery, token exchange and
-/// userinfo. Redirects are NOT followed (SSRF protection).
-fn oidc_reqwest_client() -> Result<reqwest::Client> {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .context("failed to build OIDC HTTP client")
 }
 
 pub(crate) fn read_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
@@ -425,20 +446,14 @@ pub(crate) async fn oidc_callback(
         }
     };
 
-    let http_client = match oidc_reqwest_client() {
-        Ok(client) => client,
-        Err(err) => {
-            tracing::error!(%err, "failed to build OIDC HTTP client");
-            return login_error_response("OIDC HTTP client unavailable.");
-        }
-    };
+    let http_client = runtime.http_client();
 
     let token_response = match client.exchange_code(AuthorizationCode::new(code)) {
         Ok(builder) => {
             let verifier = openidconnect::PkceCodeVerifier::new(pkce_verifier);
             match builder
                 .set_pkce_verifier(verifier)
-                .request_async(&http_client)
+                .request_async(http_client)
                 .await
             {
                 Ok(response) => response,
@@ -480,7 +495,7 @@ pub(crate) async fn oidc_callback(
     // viewer — the safest role.
     let groups = match client.user_info(token_response.access_token().to_owned(), None) {
         Ok(builder) => match builder
-            .request_async::<PaddockClaims, _, CoreGenderClaim>(&http_client)
+            .request_async::<PaddockClaims, _, CoreGenderClaim>(http_client)
             .await
         {
             Ok(userinfo) => userinfo
@@ -518,7 +533,7 @@ pub(crate) async fn oidc_callback(
         role = %role,
         "OIDC login succeeded"
     );
-    state.audit("oidc_login", &[("subject", &subject), ("role", &role)]);
+    state.audit_async("oidc_login", &[("subject", &subject), ("role", &role)]).await;
 
     let secure = should_use_secure_cookie(&state, &headers);
     Response::builder()
@@ -561,8 +576,11 @@ pub(crate) async fn oidc_logout(
         state.sessions.delete(&id);
     }
     let secure = should_use_secure_cookie(&state, &headers);
+    // In OIDC mode, redirecting straight to `/dashboard/auth/login` would
+    // silently re-authenticate an active IdP session; land on a signed-out
+    // confirmation page instead.
     let login_location = if state.oidc_runtime.is_some() {
-        "/dashboard/auth/login"
+        crate::auth::LOGGED_OUT_PATH
     } else {
         crate::auth::LOGIN_PATH
     };

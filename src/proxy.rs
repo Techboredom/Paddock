@@ -1,12 +1,15 @@
+use std::borrow::Cow;
+use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::body::{Body, Bytes};
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::OwnedSemaphorePermit;
 
@@ -67,7 +70,6 @@ pub(crate) fn resolve_caller(
 ) -> Result<CallerResolution, Response> {
     if let Some(token) = crate::auth::bearer_token(headers) {
         if let Some(record) = state.api_keys.validate(&token) {
-            state.api_keys.mark_used(record.id.as_str());
             return Ok(CallerResolution {
                 identity: CallerIdentity::named(record.subject.as_str(), record.email.as_deref()),
                 strip_auth: true,
@@ -90,22 +92,33 @@ pub(crate) fn resolve_caller(
             strip_auth: false,
         });
     }
+    if state.require_inference_auth {
+        return Err(error_json(
+            StatusCode::UNAUTHORIZED,
+            "authentication required",
+        ));
+    }
     Ok(CallerResolution {
         identity: CallerIdentity::anonymous(),
         strip_auth: false,
     })
 }
 
+/// Minimal deserialization target for `extract_model` so serde skips all other
+/// JSON fields (including large multimodal/base64 payloads) without building a
+/// full DOM tree.
+#[derive(Deserialize)]
+struct ModelOnly<'a> {
+    #[serde(borrow)]
+    model: Option<Cow<'a, str>>,
+}
+
 /// Returns the `model` field of an inference JSON body, or `"unknown"`.
 pub(crate) fn extract_model(body: &Bytes) -> String {
-    serde_json::from_slice::<serde_json::Value>(body)
+    serde_json::from_slice::<ModelOnly<'_>>(body)
         .ok()
-        .and_then(|value| {
-            value
-                .get("model")
-                .and_then(serde_json::Value::as_str)
-                .map(ToString::to_string)
-        })
+        .and_then(|parsed| parsed.model)
+        .map(Cow::into_owned)
         .unwrap_or_else(|| "unknown".to_string())
 }
 
@@ -186,12 +199,12 @@ fn is_mutating_admin_passthrough(method: &Method, path: &str) -> bool {
 /// `PADDOCK_ALLOW_ADMIN_PASSTHROUGH=true` is set or dashboard authentication
 /// is configured and the request presents valid operator/admin credentials.
 fn admin_passthrough_allowed(state: &AppState, headers: &HeaderMap) -> bool {
-    if std::env::var("PADDOCK_ALLOW_ADMIN_PASSTHROUGH")
-        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-    {
+    if state.allow_admin_passthrough {
         return true;
     }
-    let dashboard_auth_configured = state.dashboard_token.is_some() || state.oidc_runtime.is_some();
+    let dashboard_auth_configured = state.dashboard_token.is_some()
+        || state.oidc_runtime.is_some()
+        || state.users.is_some();
     if dashboard_auth_configured {
         return crate::auth::authenticated_role(state, headers)
             .is_some_and(|role| role.can_mutate());
@@ -317,7 +330,10 @@ pub async fn queued_inference(
         respond: respond.clone(),
         disarmed: false,
     };
-    let response = respond.wait().await;
+    let response = respond
+        .wait()
+        .await
+        .unwrap_or_else(|| error_json(StatusCode::GONE, "request aborted"));
     guard.disarmed = true;
     response
 }
@@ -327,7 +343,7 @@ pub(crate) fn incompatible_endpoint_response(model: &str, backend: &Backend, pat
     error_json(
         StatusCode::BAD_REQUEST,
         format!(
-            "model '{model}' is routed to backend '{}', which only supports the OpenAI-compatible API ('/v1/chat/completions', '/v1/completions', '/v1/embeddings'); '{path}' is not supported there",
+            "model '{model}' is routed to backend '{}', which only supports the OpenAI-compatible API ('/v1/chat/completions', '/v1/completions', '/v1/embeddings', '/v1/responses'); '{path}' is not supported there",
             backend.name
         ),
     )
@@ -399,8 +415,11 @@ pub async fn passthrough(
 
     let url = format!("{}{}", default.base_url, path);
 
+    // Strip Authorization so Paddock's break-glass dashboard token or API keys
+    // never leak upstream on passthrough endpoints (e.g. /api/pull, /api/tags).
+    let safe_headers = strip_authorization(&headers);
     let mut request = state.upstream.request(method, &url);
-    for (key, value) in filter_headers(&headers).iter() {
+    for (key, value) in filter_headers(&safe_headers).iter() {
         request = request.header(key, value);
     }
     if !body.is_empty() {
@@ -542,26 +561,177 @@ pub async fn health() -> Json<serde_json::Value> {
     }))
 }
 
-/// Readiness probe. When the default (Ollama) backend is configured, readiness
-/// requires it to answer — the same contract as before Ollama became optional.
-/// Otherwise the proxy reports ready once any configured backend is reachable.
-/// The body always reports per-backend reachability without exposing internal
-/// upstream URLs.
-pub async fn ready(State(state): State<Arc<AppState>>) -> Response {
-    let mut report = serde_json::Map::new();
+/// `GET /v1/models` — aggregates OpenAI-compatible model listings across all
+/// configured backends (Ollama, vLLM, llama.cpp), filtered to the models each
+/// backend actually serves according to Paddock's routing table.
+pub async fn models_list(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(response) = resolve_caller(&state, &headers) {
+        return response;
+    }
+
+    let backends = state.all_backends();
+    let results = futures_util::future::join_all(
+        backends
+            .iter()
+            .map(|backend| fetch_backend_models(&state.upstream, backend)),
+    )
+    .await;
+
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut data: Vec<serde_json::Value> = Vec::new();
+
+    for (backend, maybe_models) in backends.iter().zip(results) {
+        let Some(upstream_models) = maybe_models else {
+            continue;
+        };
+        for item in upstream_models {
+            let Some(id) = item.get("id").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            // Only expose models that actually route to this backend.
+            let routes_here = state
+                .select_backend(id)
+                .is_some_and(|routed| Arc::ptr_eq(&routed, backend));
+            if routes_here && seen.insert(id.to_string()) {
+                data.push(item);
+            }
+        }
+        // For reachable named backends, synthesize minimal OpenAI entries for
+        // any explicitly configured model not returned in the upstream list so
+        // discovery stays consistent with routing.
+        if !backend.catch_all {
+            for model in &backend.models {
+                if seen.insert(model.clone()) {
+                    data.push(json!({
+                        "id": model,
+                        "object": "model",
+                        "owned_by": backend.name,
+                    }));
+                }
+            }
+        }
+    }
+
+    data.sort_by(|a, b| {
+        a.get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .cmp(b.get("id").and_then(|v| v.as_str()).unwrap_or(""))
+    });
+
+    Json(json!({
+        "object": "list",
+        "data": data,
+    }))
+    .into_response()
+}
+
+/// `GET /v1/models/{*id}` — returns metadata for a single model from the
+/// backend that serves it (404 if unroutable or absent).
+pub async fn model_get(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(response) = resolve_caller(&state, &headers) {
+        return response;
+    }
+    let Some(backend) = state.select_backend(&id) else {
+        return error_json(StatusCode::NOT_FOUND, format!("model '{id}' not found"));
+    };
+    let Some(upstream_models) = fetch_backend_models(&state.upstream, &backend).await else {
+        return error_json(
+            StatusCode::BAD_GATEWAY,
+            format!("backend '{}' is unreachable", backend.name),
+        );
+    };
+    if let Some(found) = upstream_models
+        .into_iter()
+        .find(|item| item.get("id").and_then(|v| v.as_str()) == Some(id.as_str()))
+    {
+        return Json(found).into_response();
+    }
+    if !backend.catch_all && backend.models.iter().any(|m| m == &id) {
+        return Json(json!({
+            "id": id,
+            "object": "model",
+            "owned_by": backend.name,
+        }))
+        .into_response();
+    }
+    error_json(StatusCode::NOT_FOUND, format!("model '{id}' not found"))
+}
+
+/// Queries a backend's `/v1/models` endpoint (bounded to 5 seconds, no client
+/// auth headers forwarded). Returns `None` if the backend is unreachable or
+/// returned an error status.
+async fn fetch_backend_models(
+    client: &reqwest::Client,
+    backend: &Backend,
+) -> Option<Vec<serde_json::Value>> {
+    let url = format!("{}/v1/models", backend.base_url);
+    let response = tokio::time::timeout(Duration::from_secs(5), client.get(&url).send())
+        .await
+        .ok()?
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let body = tokio::time::timeout(Duration::from_secs(5), response.bytes())
+        .await
+        .ok()?
+        .ok()?;
+    let parsed: serde_json::Value = serde_json::from_slice(&body).ok()?;
+    let list = parsed
+        .get("data")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    Some(list)
+}
+
+/// Probes all configured backends concurrently and returns `(name, reachable)`
+/// pairs plus the overall readiness verdict.
+pub(crate) async fn probe_all_backends(
+    state: &AppState,
+) -> (bool, Vec<(String, bool)>) {
+    let backends = state.all_backends();
+    let results = futures_util::future::join_all(
+        backends
+            .iter()
+            .map(|backend| probe_backend(&state.upstream, backend)),
+    )
+    .await;
+    let mut statuses = Vec::with_capacity(backends.len());
     let mut any_reachable = false;
     let mut default_ready: Option<bool> = None;
-    for backend in state.all_backends() {
-        let reachable = probe_backend(&state.upstream, &backend).await;
-        report.insert(backend.name.clone(), json!({ "reachable": reachable }));
+    for (backend, reachable) in backends.iter().zip(results) {
+        statuses.push((backend.name.clone(), reachable));
         if let Some(default) = &state.default_backend {
-            if Arc::ptr_eq(&backend, default) {
+            if Arc::ptr_eq(backend, default) {
                 default_ready = Some(reachable);
             }
         }
         any_reachable |= reachable;
     }
     let ready = default_ready.unwrap_or(any_reachable);
+    (ready, statuses)
+}
+
+/// Readiness probe. When the default (Ollama) backend is configured, readiness
+/// requires it to answer — the same contract as before Ollama became optional.
+/// Otherwise the proxy reports ready once any configured backend is reachable.
+/// The body always reports per-backend reachability without exposing internal
+/// upstream URLs.
+pub async fn ready(State(state): State<Arc<AppState>>) -> Response {
+    let (ready, statuses) = probe_all_backends(&state).await;
+    let mut report = serde_json::Map::new();
+    for (name, reachable) in statuses {
+        report.insert(name, json!({ "reachable": reachable }));
+    }
     if ready {
         Json(json!({ "status": "ready", "backends": report })).into_response()
     } else {
@@ -589,8 +759,8 @@ pub async fn metrics(State(state): State<Arc<AppState>>) -> Response {
     use std::fmt::Write;
 
     let m = &state.metrics;
-    let model_stats = state.model_stats();
-    let waiting: usize = model_stats.iter().map(|(_, _, waiting, _)| *waiting).sum();
+    let queue_stats: Vec<_> = state.all_queues().into_iter().map(|q| q.stats()).collect();
+    let waiting: usize = queue_stats.iter().map(|s| s.waiting).sum();
 
     let mut text = String::new();
     let _ = writeln!(
@@ -661,15 +831,72 @@ pub async fn metrics(State(state): State<Arc<AppState>>) -> Response {
     let _ = writeln!(text, "paddock_waiting_requests {waiting}");
     let _ = writeln!(
         text,
+        "# HELP paddock_prompt_tokens_total Prompt tokens observed in queued inference responses."
+    );
+    let _ = writeln!(text, "# TYPE paddock_prompt_tokens_total counter");
+    let _ = writeln!(
+        text,
+        "paddock_prompt_tokens_total {}",
+        m.prompt_tokens_total.load(Ordering::Relaxed)
+    );
+    let _ = writeln!(
+        text,
+        "# HELP paddock_completion_tokens_total Completion tokens observed in queued inference responses."
+    );
+    let _ = writeln!(text, "# TYPE paddock_completion_tokens_total counter");
+    let _ = writeln!(
+        text,
+        "paddock_completion_tokens_total {}",
+        m.completion_tokens_total.load(Ordering::Relaxed)
+    );
+    let _ = writeln!(
+        text,
+        "# HELP paddock_async_jobs_stored Async jobs currently stored in memory."
+    );
+    let _ = writeln!(text, "# TYPE paddock_async_jobs_stored gauge");
+    let _ = writeln!(text, "paddock_async_jobs_stored {}", state.async_jobs.size());
+    let _ = writeln!(
+        text,
+        "# HELP paddock_async_jobs_bytes Total buffered response bytes held by stored async jobs."
+    );
+    let _ = writeln!(text, "# TYPE paddock_async_jobs_bytes gauge");
+    let _ = writeln!(
+        text,
+        "paddock_async_jobs_bytes {}",
+        state.async_jobs.total_bytes()
+    );
+    let _ = writeln!(
+        text,
+        "# HELP paddock_async_jobs_evicted_total Async jobs evicted due to count or byte capacity limits."
+    );
+    let _ = writeln!(text, "# TYPE paddock_async_jobs_evicted_total counter");
+    let _ = writeln!(
+        text,
+        "paddock_async_jobs_evicted_total {}",
+        state.async_jobs.evicted_total()
+    );
+    let _ = writeln!(
+        text,
+        "# HELP paddock_per_user_evicted_buckets_total Stale per-user tracking buckets evicted at capacity."
+    );
+    let _ = writeln!(text, "# TYPE paddock_per_user_evicted_buckets_total counter");
+    let _ = writeln!(
+        text,
+        "paddock_per_user_evicted_buckets_total {}",
+        m.evicted_buckets()
+    );
+    let _ = writeln!(
+        text,
         "# HELP paddock_queue_depth Requests waiting per (backend, model)."
     );
     let _ = writeln!(text, "# TYPE paddock_queue_depth gauge");
-    for (backend, model, waiting, _) in &model_stats {
+    for s in &queue_stats {
         let _ = writeln!(
             text,
-            "paddock_queue_depth{{backend=\"{}\",model=\"{}\"}} {waiting}",
-            escape_label(backend),
-            escape_label(model)
+            "paddock_queue_depth{{backend=\"{}\",model=\"{}\"}} {}",
+            escape_label(&s.backend),
+            escape_label(&s.model),
+            s.waiting
         );
     }
     let _ = writeln!(
@@ -677,12 +904,41 @@ pub async fn metrics(State(state): State<Arc<AppState>>) -> Response {
         "# HELP paddock_model_active_requests Requests currently being served per (backend, model) (streaming included)."
     );
     let _ = writeln!(text, "# TYPE paddock_model_active_requests gauge");
-    for (backend, model, _, active) in &model_stats {
+    for s in &queue_stats {
         let _ = writeln!(
             text,
-            "paddock_model_active_requests{{backend=\"{}\",model=\"{}\"}} {active}",
-            escape_label(backend),
-            escape_label(model)
+            "paddock_model_active_requests{{backend=\"{}\",model=\"{}\"}} {}",
+            escape_label(&s.backend),
+            escape_label(&s.model),
+            s.active
+        );
+    }
+    let _ = writeln!(
+        text,
+        "# HELP paddock_model_served_total Requests forwarded upstream per (backend, model)."
+    );
+    let _ = writeln!(text, "# TYPE paddock_model_served_total counter");
+    for s in &queue_stats {
+        let _ = writeln!(
+            text,
+            "paddock_model_served_total{{backend=\"{}\",model=\"{}\"}} {}",
+            escape_label(&s.backend),
+            escape_label(&s.model),
+            s.served
+        );
+    }
+    let _ = writeln!(
+        text,
+        "# HELP paddock_model_cancelled_total Queued requests cancelled per (backend, model)."
+    );
+    let _ = writeln!(text, "# TYPE paddock_model_cancelled_total counter");
+    for s in &queue_stats {
+        let _ = writeln!(
+            text,
+            "paddock_model_cancelled_total{{backend=\"{}\",model=\"{}\"}} {}",
+            escape_label(&s.backend),
+            escape_label(&s.model),
+            s.cancelled
         );
     }
 
@@ -737,7 +993,17 @@ pub async fn root(State(state): State<Arc<AppState>>) -> Json<serde_json::Value>
                 "POST /api/embeddings (Ollama only)",
                 "POST /v1/chat/completions",
                 "POST /v1/completions",
-                "POST /v1/embeddings"
+                "POST /v1/embeddings",
+                "POST /v1/responses"
+            ],
+            "models": [
+                "GET /v1/models",
+                "GET /v1/models/{id}"
+            ],
+            "async jobs": [
+                "POST /v1/jobs",
+                "GET /v1/jobs/{token}",
+                "DELETE /v1/jobs/{token}"
             ],
             "direct proxy": direct_proxy,
             "health": "GET /health (liveness)",

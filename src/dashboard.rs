@@ -24,9 +24,21 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
   :root { color-scheme: dark; }
   * { box-sizing: border-box; }
   body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0d1117; color: #e6edf3; }
-  header { display: flex; justify-content: space-between; align-items: baseline; padding: 16px 24px; border-bottom: 1px solid #21262d; }
+  header { display: flex; justify-content: space-between; align-items: center; gap: 16px; flex-wrap: wrap; padding: 16px 24px; border-bottom: 1px solid #21262d; }
   h1 { font-size: 20px; margin: 0; }
+  .header-right { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
   #updated { color: #8b949e; font-size: 13px; }
+  #backend-health { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .health-pill { display: inline-flex; align-items: center; gap: 5px; border-radius: 99px; padding: 2px 10px; font-size: 12px; border: 1px solid #30363d; background: #161b22; color: #c9d1d9; }
+  .health-pill.ok { border-color: #238636; color: #3fb950; }
+  .health-pill.down { border-color: #da3633; color: #f85149; }
+  .user-badge { font-size: 12px; color: #c9d1d9; background: #161b22; border: 1px solid #30363d; border-radius: 99px; padding: 3px 10px; }
+  button.signout { background: transparent; color: #8b949e; border: 1px solid #30363d; border-radius: 6px; padding: 4px 10px; cursor: pointer; font-size: 12px; }
+  button.signout:hover { color: #e6edf3; border-color: #8b949e; }
+  button.key-copy { background: #238636; color: #fff; border: none; border-radius: 6px; padding: 6px 12px; cursor: pointer; font-size: 12px; margin-top: 8px; margin-right: 8px; }
+  button.key-copy:hover { background: #2ea043; }
+  button.user-pw { background: #30363d; color: #e6edf3; border: none; border-radius: 6px; padding: 4px 10px; cursor: pointer; font-size: 12px; margin-right: 6px; }
+  button.user-pw:hover { background: #484f58; }
   main { padding: 24px; max-width: 1400px; margin: 0 auto; }
   .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 12px; margin-bottom: 24px; }
   .card { background: #161b22; border: 1px solid #21262d; border-radius: 12px; padding: 16px; }
@@ -81,7 +93,14 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
 <body>
 <header>
   <h1>Paddock <span style="color:#8b949e;font-weight:400">dashboard</span></h1>
-  <div id="updated">loading…</div>
+  <div id="backend-health"></div>
+  <div class="header-right">
+    <span id="user-badge" class="user-badge" style="display:none"></span>
+    <form id="logout-form" method="post" action="/dashboard/auth/logout" style="display:none;margin:0">
+      <button type="submit" class="signout">Sign out</button>
+    </form>
+    <div id="updated">loading…</div>
+  </div>
 </header>
 <main>
   <div id="error-banner" class="error-banner"></div>
@@ -169,6 +188,10 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
 
   <section id="admin-keys-section" style="display:none">
     <h2>Admin — all API keys <span class="pill">admin</span></h2>
+    <form id="rotate-key-form" class="user-create" style="display:none">
+      <input id="rotate-file-key" type="password" placeholder="new 32-byte file key (64 hex or 44 base64)" autocomplete="off" required>
+      <button type="submit" class="key-add">Rotate file key</button>
+    </form>
     <table>
       <thead><tr>
         <th>ID</th><th>Subject</th><th>Created</th><th class="num">Last used</th><th></th>
@@ -176,6 +199,16 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
       <tbody id="admin-keys-body"></tbody>
     </table>
     <div id="admin-keys-status" class="empty"></div>
+  </section>
+
+  <section id="password-section" style="display:none">
+    <h2>Change password <span class="pill">local</span></h2>
+    <form id="me-password-form" class="user-create">
+      <input id="cur-password" type="password" placeholder="current password" autocomplete="current-password" required>
+      <input id="new-password" type="password" placeholder="new password (min 12 chars)" autocomplete="new-password" required minlength="12">
+      <button type="submit" class="user-add">Update password</button>
+    </form>
+    <div id="password-status" class="empty"></div>
   </section>
 
   <section>
@@ -225,7 +258,49 @@ async function fetchJson(url, options) {
   return res.json();
 }
 
+let currentUser = null;
+let refreshTick = 0;
+
+async function loadMe() {
+  try {
+    currentUser = await fetchJson("/dashboard/api/me");
+    const badge = $("user-badge");
+    const logoutForm = $("logout-form");
+    if (currentUser.authenticated && currentUser.auth_mode !== "open") {
+      const label = currentUser.subject ? (currentUser.subject + " · " + currentUser.role) : currentUser.role;
+      badge.textContent = label;
+      badge.style.display = "inline-block";
+      logoutForm.style.display = "inline-block";
+    } else {
+      badge.style.display = "none";
+      logoutForm.style.display = "none";
+    }
+    $("password-section").style.display =
+      (currentUser.auth_mode === "local" && currentUser.via === "local_password") ? "block" : "none";
+  } catch (_) {
+    currentUser = null;
+  }
+}
+
+async function refreshBackends() {
+  try {
+    const data = await fetchJson("/dashboard/api/backends");
+    const container = $("backend-health");
+    container.replaceChildren();
+    for (const b of data.backends || []) {
+      const pill = document.createElement("span");
+      pill.className = "health-pill " + (b.reachable ? "ok" : "down");
+      pill.textContent = b.name + ": " + (b.reachable ? "ok" : "down");
+      container.appendChild(pill);
+    }
+  } catch (_) {}
+}
+
 async function refresh() {
+  if (document.hidden) return;
+  if (!currentUser) {
+    await loadMe();
+  }
   showError(null);
   try {
     const [queues, jobs, usage] = await Promise.all([
@@ -323,10 +398,21 @@ async function refresh() {
     showError("Could not reach the dashboard API: " + err.message);
     $("updated").textContent = "unreachable";
   }
-  refreshUsers();
-  refreshPerUser();
-  refreshKeys();
-  refreshAdminKeys();
+  if (refreshTick % 5 === 0) {
+    refreshBackends();
+  }
+  refreshTick += 1;
+
+  const isAdmin = !currentUser || currentUser.role === "admin";
+  const hasIdentitySession = !currentUser || currentUser.via === "oidc" || currentUser.via === "local_password";
+  if (isAdmin) {
+    refreshUsers();
+    refreshPerUser();
+    refreshAdminKeys();
+  }
+  if (hasIdentitySession) {
+    refreshKeys();
+  }
 }
 
 async function refreshPerUser() {
@@ -466,6 +552,11 @@ async function refreshUsers() {
       tdSessions.textContent = String(u.active_sessions);
       tr.appendChild(tdSessions);
       const tdAction = document.createElement("td");
+      const pw = document.createElement("button");
+      pw.className = "user-pw";
+      pw.textContent = "Reset PW";
+      pw.addEventListener("click", () => resetUserPassword(u.id, pw));
+      tdAction.appendChild(pw);
       const del = document.createElement("button");
       del.className = "user-del";
       del.textContent = "Delete";
@@ -499,8 +590,34 @@ async function changeRole(id, role, select) {
   }
 }
 
+async function resetUserPassword(id, button) {
+  const pw = window.prompt("New password for '" + id + "' (at least 12 characters):");
+  if (pw === null) return;
+  if (pw.length < 12) {
+    $("users-status").textContent = "Password must be at least 12 characters.";
+    return;
+  }
+  button.disabled = true;
+  button.textContent = "Saving…";
+  $("users-status").textContent = "";
+  try {
+    const res = await fetch("/dashboard/api/users/" + encodeURIComponent(id) + "/password", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ password: pw }),
+    });
+    if (!res.ok) throw new Error(await res.text() || ("HTTP " + res.status));
+    $("users-status").textContent = "Password updated for " + id + ".";
+  } catch (err) {
+    $("users-status").textContent = "Password reset failed: " + err.message;
+  } finally {
+    button.disabled = false;
+    button.textContent = "Reset PW";
+  }
+}
+
 async function deleteUser(id, button) {
-  if (!window.confirm("Delete user '" + id + "'? Their sessions will be invalidated.")) return;
+  if (!window.confirm("Delete user '" + id + "'? Their sessions and API keys will be invalidated.")) return;
   button.disabled = true;
   button.textContent = "Deleting…";
   try {
@@ -582,6 +699,23 @@ function showKeySecret(id, token) {
   note.className = "key-note";
   note.textContent = "ID " + id + " · treat this like a password. It cannot be retrieved later — revoke it and mint a new one if it is lost.";
   box.appendChild(note);
+  const copy = document.createElement("button");
+  copy.type = "button";
+  copy.className = "key-copy";
+  copy.textContent = "Copy";
+  copy.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(token);
+      copy.textContent = "Copied!";
+      setTimeout(() => { copy.textContent = "Copy"; }, 1500);
+    } catch (_) {
+      input.select();
+      document.execCommand("copy");
+      copy.textContent = "Copied!";
+      setTimeout(() => { copy.textContent = "Copy"; }, 1500);
+    }
+  });
+  box.appendChild(copy);
   const dismiss = document.createElement("button");
   dismiss.type = "button";
   dismiss.className = "key-dismiss";
@@ -638,6 +772,7 @@ async function refreshAdminKeys() {
     if (!res.ok) throw new Error(await res.text() || ("HTTP " + res.status));
     const data = await res.json();
     section.style.display = "block";
+    $("rotate-key-form").style.display = data.in_memory ? "none" : "flex";
     const body = $("admin-keys-body");
     body.replaceChildren();
     if (!data.keys.length) {
@@ -730,6 +865,64 @@ async function cancelJob(id, button) {
   }
 }
 
+$("rotate-key-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const input = $("rotate-file-key");
+  const button = event.target.querySelector("button");
+  const newKey = input.value.trim();
+  if (!newKey) return;
+  button.disabled = true;
+  button.textContent = "Rotating…";
+  $("admin-keys-status").textContent = "";
+  try {
+    const res = await fetch("/dashboard/api/admin/keys/rotate", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ new_file_key: newKey }),
+    });
+    if (!res.ok) throw new Error(await res.text() || ("HTTP " + res.status));
+    const data = await res.json();
+    input.value = "";
+    $("admin-keys-status").textContent =
+      "Rotated file key for " + data.records + " record(s). Update PADDOCK_KEYS_FILE_KEY before restarting.";
+  } catch (err) {
+    $("admin-keys-status").textContent = "Rotation failed: " + err.message;
+  } finally {
+    button.disabled = false;
+    button.textContent = "Rotate file key";
+  }
+});
+
+$("me-password-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const button = event.target.querySelector("button");
+  const currentPassword = $("cur-password").value;
+  const newPassword = $("new-password").value;
+  button.disabled = true;
+  button.textContent = "Updating…";
+  $("password-status").textContent = "";
+  try {
+    const res = await fetch("/dashboard/api/me/password", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ current_password: currentPassword, new_password: newPassword }),
+    });
+    if (!res.ok) throw new Error(await res.text() || ("HTTP " + res.status));
+    $("cur-password").value = "";
+    $("new-password").value = "";
+    $("password-status").textContent = "Password updated.";
+  } catch (err) {
+    $("password-status").textContent = "Update failed: " + err.message;
+  } finally {
+    button.disabled = false;
+    button.textContent = "Update password";
+  }
+});
+
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) refresh();
+});
+
 refresh();
 setInterval(refresh, 2000);
 </script>
@@ -747,6 +940,138 @@ fn html_response() -> Response {
 
 pub async fn dashboard_page() -> Response {
     html_response()
+}
+
+/// `GET /dashboard/api/me` — returns the authenticated caller's identity, role,
+/// and auth mode so the dashboard UI only polls endpoints the caller can access.
+pub async fn me(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+) -> Json<Value> {
+    let auth_mode = if state.oidc_runtime.is_some() {
+        "oidc"
+    } else if state.users.is_some() {
+        "local"
+    } else if state.dashboard_token.is_some() {
+        "token"
+    } else {
+        "open"
+    };
+    if let Some((_, session)) = crate::oidc::session_for_request(&state, &headers) {
+        return Json(json!({
+            "authenticated": true,
+            "auth_mode": auth_mode,
+            "subject": session.subject,
+            "email": session.email,
+            "role": session.role,
+            "via": session.via.as_str(),
+        }));
+    }
+    if crate::auth::break_glass_presented(&state, &headers) {
+        return Json(json!({
+            "authenticated": true,
+            "auth_mode": auth_mode,
+            "subject": crate::state::BREAK_GLASS_SUBJECT,
+            "email": Value::Null,
+            "role": "admin",
+            "via": "break_glass",
+        }));
+    }
+    if auth_mode == "open" {
+        return Json(json!({
+            "authenticated": false,
+            "auth_mode": "open",
+            "subject": Value::Null,
+            "email": Value::Null,
+            "role": "admin",
+            "via": Value::Null,
+        }));
+    }
+    Json(json!({
+        "authenticated": false,
+        "auth_mode": auth_mode,
+        "subject": Value::Null,
+        "email": Value::Null,
+        "role": Value::Null,
+        "via": Value::Null,
+    }))
+}
+
+/// `GET /dashboard/api/backends` — concurrent per-backend reachability check
+/// for the dashboard header pills (never exposes internal upstream URLs).
+pub async fn backends_status(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let (ready, statuses) = crate::proxy::probe_all_backends(&state).await;
+    let backends: Vec<Value> = statuses
+        .into_iter()
+        .map(|(name, reachable)| json!({ "name": name, "reachable": reachable }))
+        .collect();
+    Json(json!({
+        "ready": ready,
+        "backends": backends,
+    }))
+}
+
+#[derive(Deserialize)]
+pub struct SelfPasswordBody {
+    pub current_password: String,
+    pub new_password: String,
+}
+
+/// `POST /dashboard/api/me/password` — allows a signed-in local-mode user to
+/// change their own password after verifying their current password.
+pub async fn me_change_password(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<SelfPasswordBody>,
+) -> Response {
+    let users = match users_store(&state) {
+        Ok(u) => Arc::clone(u),
+        Err(res) => return res,
+    };
+    let Some((_, session)) = crate::oidc::session_for_request(&state, &headers) else {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "password change requires a local user session" })),
+        )
+            .into_response();
+    };
+    if session.via != crate::oidc::SessionVia::LocalPassword {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "password change is only available for local users" })),
+        )
+            .into_response();
+    }
+    let subject = session.subject.clone();
+    let current = body.current_password;
+    let new_pw = body.new_password;
+    let verify_users = Arc::clone(&users);
+    let verify_subject = subject.clone();
+    let verified = tokio::task::spawn_blocking(move || verify_users.verify(&verify_subject, &current))
+        .await
+        .unwrap_or(false);
+    if !verified {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "current password is incorrect" })),
+        )
+            .into_response();
+    }
+    let update_subject = subject.clone();
+    let updated = tokio::task::spawn_blocking(move || users.update_password(&update_subject, &new_pw))
+        .await
+        .map_err(|e| anyhow::anyhow!("worker failed: {e}"))
+        .and_then(|r| r);
+    match updated {
+        Ok(_) => {
+            tracing::info!(user_id = %subject, "user changed own password");
+            state
+                .audit_async("user_password_changed", &[("actor", &subject), ("target", &subject)])
+                .await;
+            Json(json!({ "updated": true })).into_response()
+        }
+        Err(err) => classify_users_error(err),
+    }
 }
 
 /// Per-queue status and wait-time statistics.
@@ -848,23 +1173,36 @@ pub async fn cancel_job(
 ) -> Response {
     match state.remove_waiting_job(id) {
         Some(pending) => {
+            let actor = actor_subject(&state, &headers);
+            let is_break_glass = actor.is_none() && crate::auth::break_glass_presented(&state, &headers);
+            let actor_label = actor
+                .as_deref()
+                .unwrap_or(if is_break_glass { crate::state::BREAK_GLASS_SUBJECT } else { "unknown" });
             tracing::info!(
                 id,
                 backend = %pending.backend,
                 model = %pending.model,
-                actor = ?actor_subject(&state, &headers),
+                actor = %actor_label,
                 "job cancelled by administrator"
             );
-            state.audit("job_cancelled", &[
-                ("id", &id.to_string()),
-                ("backend", &pending.backend),
-                ("model", &pending.model),
-                ("actor", actor_subject(&state, &headers).as_deref().unwrap_or("unknown")),
-            ]);
+            state
+                .audit_async(
+                    "job_cancelled",
+                    &[
+                        ("id", &id.to_string()),
+                        ("backend", &pending.backend),
+                        ("model", &pending.model),
+                        ("actor", actor_label),
+                    ],
+                )
+                .await;
             // Attribute the cancellation to the acting admin (break-glass
             // token → sentinel, not a named user).
-            if let Some(actor) = actor_subject(&state, &headers) {
+            if let Some(actor) = actor {
                 let caller = crate::state::CallerIdentity::named(&actor, None);
+                state.metrics.attribute(&caller, crate::state::CallerEvent::Cancelled);
+            } else if is_break_glass {
+                let caller = crate::state::CallerIdentity::break_glass();
                 state.metrics.attribute(&caller, crate::state::CallerEvent::Cancelled);
             }
             // Also count this as an owner-side cancellation for the job owner.
@@ -1016,10 +1354,17 @@ pub async fn admin_keys_rotate(
                 .into_response()
         }
     };
-    match state.api_keys.rotate_file_key(new_key) {
+    let keys_store = Arc::clone(&state.api_keys);
+    let result = tokio::task::spawn_blocking(move || keys_store.rotate_file_key(new_key))
+        .await
+        .map_err(|e| crate::api_keys::RotateFileKeyError::Io(anyhow::anyhow!("worker failed: {e}")))
+        .and_then(|r| r);
+    match result {
         Ok(count) => {
             tracing::info!(records = count, "API keys file rotated");
-            state.audit("keys_file_rotated", &[("records", &count.to_string())]);
+            state
+                .audit_async("keys_file_rotated", &[("records", &count.to_string())])
+                .await;
             Json(json!({ "rotated": true, "records": count })).into_response()
         }
         Err(e @ crate::api_keys::RotateFileKeyError::InMemoryMode)
@@ -1049,33 +1394,49 @@ pub async fn admin_keys_revoke(
     }
     let target = state.api_keys.admin_all().into_iter().find(|r| r.id == id);
     match target {
-        Some(record) => match state.api_keys.revoke(&record.id) {
-            Ok(true) => {
-                tracing::info!(
-                    actor = ?actor_subject(&state, &headers),
-                    key_id = %record.id,
-                    target = %record.subject,
-                    "api key revoked by admin"
-                );
-                state.audit("api_key_revoked", &[
-                    ("actor", actor_subject(&state, &headers).as_deref().unwrap_or("unknown")),
-                    ("target", &record.subject),
-                    ("key_id", &record.id),
-                    ("by", "admin"),
-                ]);
-                Json(json!({ "deleted": true, "id": record.id })).into_response()
+        Some(record) => {
+            let keys_store = Arc::clone(&state.api_keys);
+            let kid = record.id.clone();
+            let result = tokio::task::spawn_blocking(move || keys_store.revoke(&kid))
+                .await
+                .map_err(|e| anyhow::anyhow!("worker failed: {e}"))
+                .and_then(|r| r);
+            match result {
+                Ok(true) => {
+                    tracing::info!(
+                        actor = ?actor_subject(&state, &headers),
+                        key_id = %record.id,
+                        target = %record.subject,
+                        "api key revoked by admin"
+                    );
+                    state
+                        .audit_async(
+                            "api_key_revoked",
+                            &[
+                                ("actor", actor_subject(&state, &headers).as_deref().unwrap_or("unknown")),
+                                ("target", &record.subject),
+                                ("key_id", &record.id),
+                                ("by", "admin"),
+                            ],
+                        )
+                        .await;
+                    Json(json!({ "deleted": true, "id": record.id })).into_response()
+                }
+                Ok(false) => (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({ "error": "key not found" })),
+                )
+                    .into_response(),
+                Err(err) => {
+                    tracing::warn!(error = %err, key_id = %record.id, "failed to revoke API key");
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "error": "failed to persist API key revocation" })),
+                    )
+                        .into_response()
+                }
             }
-            Ok(false) => (
-                StatusCode::NOT_FOUND,
-                Json(json!({ "error": "key not found" })),
-            )
-                .into_response(),
-            Err(err) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": err.to_string() })),
-            )
-                .into_response(),
-        },
+        }
         None => (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": "key not found" })),
@@ -1128,9 +1489,28 @@ fn require_admin(state: &AppState, headers: &axum::http::HeaderMap) -> Result<()
     }
 }
 
-/// Count of admins the acting admin is not (for the last-admin guard).
-fn admin_count(users: &crate::users::UsersFile) -> usize {
-    users.count_admins()
+/// Maps `UsersFile` errors to clean HTTP status codes without leaking internal
+/// filesystem paths on persistence I/O failures.
+fn classify_users_error(err: anyhow::Error) -> Response {
+    let msg = err.to_string();
+    if msg.contains("not found") {
+        (StatusCode::NOT_FOUND, Json(json!({ "error": msg }))).into_response()
+    } else if msg.contains("already exists") {
+        (StatusCode::CONFLICT, Json(json!({ "error": msg }))).into_response()
+    } else if msg.contains("cannot demote")
+        || msg.contains("cannot delete")
+        || msg.contains("invalid ")
+        || msg.contains("password must")
+    {
+        (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response()
+    } else {
+        tracing::warn!(error = %msg, "users file persistence failed");
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "failed to persist users file" })),
+        )
+            .into_response()
+    }
 }
 
 /// GET /dashboard/api/users — local mode: list users (no hashes, no passwords).
@@ -1192,6 +1572,9 @@ pub async fn users_list(
 }
 
 /// PATCH /dashboard/api/users/{id} — change a user's role.
+/// Enforces the last-admin invariant atomically inside `UsersFile` and
+/// immediately updates any active sessions for the user so role downgrades
+/// take effect on the very next request.
 pub async fn users_update(
     State(state): State<Arc<AppState>>,
     headers: axum::http::HeaderMap,
@@ -1202,50 +1585,94 @@ pub async fn users_update(
         return res;
     }
     let users = match users_store(&state) {
-        Ok(u) => u,
+        Ok(u) => Arc::clone(u),
         Err(res) => return res,
     };
-    let Some(role) = body.get("role").and_then(|r| r.as_str()) else {
+    let Some(role) = body.get("role").and_then(|r| r.as_str()).map(ToString::to_string) else {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": "missing 'role' field" })),
         )
             .into_response();
     };
-    let target = match users.get(&id) {
-        Some(record) => record,
-        None => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(json!({ "error": format!("no user '{id}'") })),
-            )
-                .into_response()
-        }
-    };
-    // Last-admin guard: removing or demoting the only admin is an error.
-    if target.role == "admin" && role != "admin" && admin_count(users) <= 1 {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "cannot demote the last admin" })),
-        )
-            .into_response();
-    }
-    match users.update_role(&id, role) {
+    let target_id = id.clone();
+    let result = tokio::task::spawn_blocking(move || users.update_role(&target_id, &role))
+        .await
+        .map_err(|e| anyhow::anyhow!("worker failed: {e}"))
+        .and_then(|r| r);
+    match result {
         Ok(record) => {
-            tracing::info!(actor = ?actor_subject(&state, &headers), via = ?actor_via(&state, &headers), target = %record.id, role = %record.role, "user role updated");
-            state.audit("user_role_updated", &[
-                ("actor", actor_subject(&state, &headers).as_deref().unwrap_or("unknown")),
-                ("via", actor_via(&state, &headers).map(|v| v.as_str()).unwrap_or("")),
-                ("target", &record.id),
-                ("role", &record.role),
-            ]);
+            let sessions_updated = state.sessions.update_role_by_subject(&record.id, &record.role);
+            tracing::info!(
+                actor = ?actor_subject(&state, &headers),
+                via = ?actor_via(&state, &headers),
+                target = %record.id,
+                role = %record.role,
+                sessions_updated,
+                "user role updated"
+            );
+            state
+                .audit_async(
+                    "user_role_updated",
+                    &[
+                        ("actor", actor_subject(&state, &headers).as_deref().unwrap_or("unknown")),
+                        ("via", actor_via(&state, &headers).map(|v| v.as_str()).unwrap_or("")),
+                        ("target", &record.id),
+                        ("role", &record.role),
+                    ],
+                )
+                .await;
             Json(json!({ "user": record.public() })).into_response()
         }
-        Err(err) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": err.to_string() })),
-        )
-            .into_response(),
+        Err(err) => classify_users_error(err),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct AdminResetPasswordBody {
+    pub password: String,
+}
+
+/// POST /dashboard/api/users/{id}/password — admin-only password reset in
+/// local mode.
+pub async fn users_reset_password(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<AdminResetPasswordBody>,
+) -> Response {
+    if let Err(res) = require_admin(&state, &headers) {
+        return res;
+    }
+    let users = match users_store(&state) {
+        Ok(u) => Arc::clone(u),
+        Err(res) => return res,
+    };
+    let target_id = id.clone();
+    let new_pw = body.password;
+    let result = tokio::task::spawn_blocking(move || users.update_password(&target_id, &new_pw))
+        .await
+        .map_err(|e| anyhow::anyhow!("worker failed: {e}"))
+        .and_then(|r| r);
+    match result {
+        Ok(record) => {
+            tracing::info!(
+                actor = ?actor_subject(&state, &headers),
+                target = %record.id,
+                "user password reset by admin"
+            );
+            state
+                .audit_async(
+                    "user_password_reset",
+                    &[
+                        ("actor", actor_subject(&state, &headers).as_deref().unwrap_or("unknown")),
+                        ("target", &record.id),
+                    ],
+                )
+                .await;
+            Json(json!({ "updated": true, "id": record.id })).into_response()
+        }
+        Err(err) => classify_users_error(err),
     }
 }
 
@@ -1259,48 +1686,51 @@ pub async fn users_create(
         return res;
     }
     let users = match users_store(&state) {
-        Ok(u) => u,
+        Ok(u) => Arc::clone(u),
         Err(res) => return res,
     };
-    let Some(id) = body.get("id").and_then(|v| v.as_str()) else {
+    let Some(id) = body.get("id").and_then(|v| v.as_str()).map(ToString::to_string) else {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "missing 'id' field" }))).into_response();
     };
-    let Some(role) = body.get("role").and_then(|v| v.as_str()) else {
+    let Some(role) = body.get("role").and_then(|v| v.as_str()).map(ToString::to_string) else {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "missing 'role' field" }))).into_response();
     };
-    let Some(password) = body.get("password").and_then(|v| v.as_str()) else {
+    let Some(password) = body.get("password").and_then(|v| v.as_str()).map(ToString::to_string) else {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "missing 'password' field" }))).into_response();
     };
     let actor = actor_subject(&state, &headers).unwrap_or_else(|| "unknown".to_string());
-    match users.create(id, role, password, &actor) {
+    let actor_cloned = actor.clone();
+    let result = tokio::task::spawn_blocking(move || users.create(&id, &role, &password, &actor_cloned))
+        .await
+        .map_err(|e| anyhow::anyhow!("worker failed: {e}"))
+        .and_then(|r| r);
+    match result {
         Ok(record) => {
             tracing::info!(actor = %actor, via = ?actor_via(&state, &headers), target = %record.id, role = %record.role, "user created");
-            state.audit("user_created", &[
-                ("actor", &actor),
-                ("via", actor_via(&state, &headers).map(|v| v.as_str()).unwrap_or("")),
-                ("target", &record.id),
-                ("role", &record.role),
-            ]);
+            state
+                .audit_async(
+                    "user_created",
+                    &[
+                        ("actor", &actor),
+                        ("via", actor_via(&state, &headers).map(|v| v.as_str()).unwrap_or("")),
+                        ("target", &record.id),
+                        ("role", &record.role),
+                    ],
+                )
+                .await;
             (
                 StatusCode::CREATED,
                 Json(json!({ "user": record.public() })),
             )
                 .into_response()
         }
-        Err(err) => {
-            // Distinguish id conflicts from other validation failures.
-            let msg = err.to_string();
-            let status = if msg.contains("already exists") {
-                StatusCode::CONFLICT
-            } else {
-                StatusCode::BAD_REQUEST
-            };
-            (status, Json(json!({ "error": msg }))).into_response()
-        }
+        Err(err) => classify_users_error(err),
     }
 }
 
 /// DELETE /dashboard/api/users/{id} — remove a user.
+/// Enforces the last-admin invariant atomically inside `UsersFile`, revokes
+/// all active sessions, and revokes all API keys owned by the deleted user.
 pub async fn users_remove(
     State(state): State<Arc<AppState>>,
     headers: axum::http::HeaderMap,
@@ -1310,44 +1740,57 @@ pub async fn users_remove(
         return res;
     }
     let users = match users_store(&state) {
-        Ok(u) => u,
+        Ok(u) => Arc::clone(u),
         Err(res) => return res,
     };
-    let target = match users.get(&id) {
-        Some(record) => record,
-        None => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(json!({ "error": format!("no user '{id}'") })),
-            )
-                .into_response()
-        }
-    };
-    // Last-admin guard: cannot delete the only admin.
-    if target.role == "admin" && admin_count(users) <= 1 {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "cannot delete the last admin" })),
-        )
-            .into_response();
-    }
-    match users.delete(&id) {
+    let target_id = id.clone();
+    let result = tokio::task::spawn_blocking(move || users.delete(&target_id))
+        .await
+        .map_err(|e| anyhow::anyhow!("worker failed: {e}"))
+        .and_then(|r| r);
+    match result {
         Ok(record) => {
             let removed = state.sessions.delete_by_subject(&id);
-            tracing::info!(actor = ?actor_subject(&state, &headers), via = ?actor_via(&state, &headers), target = %record.id, sessions_removed = removed, "user deleted");
-            state.audit("user_deleted", &[
-                ("actor", actor_subject(&state, &headers).as_deref().unwrap_or("unknown")),
-                ("via", actor_via(&state, &headers).map(|v| v.as_str()).unwrap_or("")),
-                ("target", &record.id),
-                ("sessions_removed", &removed.to_string()),
-            ]);
+            let keys_store = Arc::clone(&state.api_keys);
+            let subject_for_keys = id.clone();
+            let keys_revoked = match tokio::task::spawn_blocking(move || {
+                keys_store.revoke_for_subject(&subject_for_keys)
+            })
+            .await
+            {
+                Ok(Ok(count)) => count,
+                Ok(Err(err)) => {
+                    tracing::warn!(error = %err, target = %record.id, "failed to revoke API keys for deleted user");
+                    0
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, target = %record.id, "worker failed revoking API keys for deleted user");
+                    0
+                }
+            };
+            tracing::info!(
+                actor = ?actor_subject(&state, &headers),
+                via = ?actor_via(&state, &headers),
+                target = %record.id,
+                sessions_removed = removed,
+                keys_revoked,
+                "user deleted"
+            );
+            state
+                .audit_async(
+                    "user_deleted",
+                    &[
+                        ("actor", actor_subject(&state, &headers).as_deref().unwrap_or("unknown")),
+                        ("via", actor_via(&state, &headers).map(|v| v.as_str()).unwrap_or("")),
+                        ("target", &record.id),
+                        ("sessions_removed", &removed.to_string()),
+                        ("keys_revoked", &keys_revoked.to_string()),
+                    ],
+                )
+                .await;
             StatusCode::NO_CONTENT.into_response()
         }
-        Err(err) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": err.to_string() })),
-        )
-            .into_response(),
+        Err(err) => classify_users_error(err),
     }
 }
 
@@ -1439,12 +1882,17 @@ pub async fn keys_create(
         Ok(c) => c,
         Err(res) => return res,
     };
-    match state.api_keys.mint(
-        &caller.subject,
-        caller.email.as_deref(),
-        &caller.role,
-        &caller.subject,
-    ) {
+    let keys_store = Arc::clone(&state.api_keys);
+    let subject = caller.subject.clone();
+    let email = caller.email.clone();
+    let role = caller.role.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        keys_store.mint(&subject, email.as_deref(), &role, &subject)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("worker failed: {e}"))
+    .and_then(|r| r);
+    match result {
         Ok(minted) => {
             tracing::info!(
                 actor = %caller.subject,
@@ -1452,7 +1900,12 @@ pub async fn keys_create(
                 key_id = %minted.id,
                 "api key minted"
             );
-            state.audit("api_key_minted", &[("actor", &caller.subject), ("key_id", &minted.id)]);
+            state
+                .audit_async(
+                    "api_key_minted",
+                    &[("actor", &caller.subject), ("key_id", &minted.id)],
+                )
+                .await;
             (
                 StatusCode::CREATED,
                 Json(json!({
@@ -1462,11 +1915,19 @@ pub async fn keys_create(
             )
                 .into_response()
         }
-        Err(err) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": err.to_string() })),
-        )
-            .into_response(),
+        Err(err) => {
+            let msg = err.to_string();
+            if msg.contains("subject is required") {
+                (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))).into_response()
+            } else {
+                tracing::warn!(error = %msg, actor = %caller.subject, "failed to mint API key");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": "failed to persist API key" })),
+                )
+                    .into_response()
+            }
+        }
     }
 }
 
@@ -1484,22 +1945,38 @@ pub async fn keys_revoke(
     let own: Vec<_> = state.api_keys.list_for(&caller.subject);
     let target = own.into_iter().find(|r| r.id == id);
     match target {
-        Some(record) => match state.api_keys.revoke(&record.id) {
-            Ok(_) => {
-                tracing::info!(
-                    actor = %caller.subject,
-                    key_id = %record.id,
-                    "api key revoked"
-                );
-                state.audit("api_key_revoked", &[("actor", &caller.subject), ("key_id", &record.id)]);
-                Json(json!({ "deleted": true, "id": record.id })).into_response()
+        Some(record) => {
+            let keys_store = Arc::clone(&state.api_keys);
+            let kid = record.id.clone();
+            let result = tokio::task::spawn_blocking(move || keys_store.revoke(&kid))
+                .await
+                .map_err(|e| anyhow::anyhow!("worker failed: {e}"))
+                .and_then(|r| r);
+            match result {
+                Ok(_) => {
+                    tracing::info!(
+                        actor = %caller.subject,
+                        key_id = %record.id,
+                        "api key revoked"
+                    );
+                    state
+                        .audit_async(
+                            "api_key_revoked",
+                            &[("actor", &caller.subject), ("key_id", &record.id)],
+                        )
+                        .await;
+                    Json(json!({ "deleted": true, "id": record.id })).into_response()
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, key_id = %record.id, "failed to revoke API key");
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "error": "failed to persist API key revocation" })),
+                    )
+                        .into_response()
+                }
             }
-            Err(err) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": err.to_string() })),
-            )
-                .into_response(),
-        },
+        }
         None => {
             let exists = state.api_keys.admin_all().into_iter().any(|r| r.id == id);
             if exists {

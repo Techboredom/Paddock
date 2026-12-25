@@ -25,14 +25,27 @@ pub struct Config {
     pub cpp_models: Vec<String>,
     /// Maximum number of requests in flight to all backends combined.
     pub global_concurrency: usize,
-    /// Maximum number of concurrent requests per model; extras wait in a FIFO queue.
+    /// Maximum number of concurrent requests per model (default across backends); extras wait in a FIFO queue.
     pub model_concurrency: usize,
+    /// Optional per-backend concurrency overrides (fall back to `model_concurrency`).
+    pub ollama_concurrency: Option<usize>,
+    pub vllm_concurrency: Option<usize>,
+    pub cpp_concurrency: Option<usize>,
     /// Maximum number of waiting requests per (backend, model) before new ones are rejected (503).
     pub max_queue_per_model: usize,
     /// Maximum time a request may wait in the queue before being rejected (504).
     pub wait_timeout: Duration,
-    /// Hard deadline for a single request against a backend.
+    /// Idle/read timeout for upstream responses (applies to TTFT and between streaming chunks).
     pub upstream_timeout: Duration,
+    /// Optional hard total duration ceiling for a single upstream request (`None` = unlimited
+    /// as long as chunks keep arriving within `upstream_timeout`).
+    pub upstream_max_duration: Option<Duration>,
+    /// When true, mutating Ollama management passthrough endpoints (`/api/pull`, `/api/delete`, …)
+    /// are allowed without dashboard operator/admin authentication.
+    pub allow_admin_passthrough: bool,
+    /// When true, inference endpoints (`/api/chat`, `/v1/*`, `/v1/jobs`) reject unauthenticated
+    /// requests with 401 instead of attributing them to `anonymous`.
+    pub require_inference_auth: bool,
     /// Optional token required to reach the dashboard (`/dashboard`,
     /// `/dashboard/api/*`). `None` means the dashboard is unauthenticated.
     pub dashboard_token: Option<String>,
@@ -55,6 +68,8 @@ pub struct Config {
     pub async_jobs_max: usize,
     /// Maximum buffered body size per async job.
     pub async_jobs_max_body_bytes: usize,
+    /// Maximum aggregate buffered bytes across all stored async jobs.
+    pub async_jobs_max_total_bytes: usize,
     /// Local-mode session lifetime in seconds (`PADDOCK_LOCAL_SESSION_TTL_SECS`,
     /// default 8 hours). Only used in local mode.
     pub local_session_ttl_secs: u64,
@@ -135,6 +150,8 @@ pub struct Backend {
     pub native_paths: bool,
     /// Path probed for readiness.
     pub probe_path: &'static str,
+    /// Maximum concurrent requests per model on this backend.
+    pub model_concurrency: usize,
 }
 
 impl Config {
@@ -165,6 +182,9 @@ impl Config {
                 Some("PADDOK_MODEL_CONCURRENCY"),
                 1,
             ),
+            ollama_concurrency: env_opt_usize("PADDOCK_OLLAMA_CONCURRENCY"),
+            vllm_concurrency: env_opt_usize("PADDOCK_VLLM_CONCURRENCY"),
+            cpp_concurrency: env_opt_usize("PADDOCK_CPP_CONCURRENCY"),
             max_queue_per_model: env_usize(
                 "PADDOCK_MAX_QUEUE_PER_MODEL",
                 Some("PADDOK_MAX_QUEUE_PER_MODEL"),
@@ -180,6 +200,9 @@ impl Config {
                 Some("PADDOK_UPSTREAM_TIMEOUT_SECS"),
                 600,
             ),
+            upstream_max_duration: env_opt_secs("PADDOCK_UPSTREAM_MAX_DURATION_SECS"),
+            allow_admin_passthrough: env_bool("PADDOCK_ALLOW_ADMIN_PASSTHROUGH"),
+            require_inference_auth: env_bool("PADDOCK_REQUIRE_INFERENCE_AUTH"),
             dashboard_token: env_opt_str("PADDOCK_DASHBOARD_TOKEN", None)
                 .map(|token| token.trim().to_string()),
             oidc: read_oidc_config()?,
@@ -189,6 +212,7 @@ impl Config {
             async_jobs_ttl: env_secs("PADDOCK_ASYNC_JOBS_TTL_SECS", Some("PADDOK_ASYNC_JOBS_TTL_SECS"), 600),
             async_jobs_max: env_usize("PADDOCK_ASYNC_JOBS_MAX", Some("PADDOK_ASYNC_JOBS_MAX"), 512),
             async_jobs_max_body_bytes: env_usize("PADDOCK_ASYNC_JOBS_MAX_BODY_BYTES", Some("PADDOK_ASYNC_JOBS_MAX_BODY_BYTES"), 16 * 1024 * 1024),
+            async_jobs_max_total_bytes: env_usize("PADDOCK_ASYNC_JOBS_MAX_TOTAL_BYTES", None, 128 * 1024 * 1024),
             local_session_ttl_secs: env_usize("PADDOCK_LOCAL_SESSION_TTL_SECS", None, 8 * 60 * 60) as u64,
             audit_file: env_opt_str("PADDOCK_AUDIT_FILE", None).map(PathBuf::from),
             audit_file_max_bytes: env_usize("PADDOCK_AUDIT_MAX_BYTES", None, 5 * 1024 * 1024) as u64,
@@ -312,6 +336,28 @@ fn env_usize(key: &str, legacy: Option<&str>, default: usize) -> usize {
         .ok()
         .map(|value| value.max(1))
         .unwrap_or(default)
+}
+
+/// Reads an optional usize env var; returns `None` if unset/unparseable,
+/// clamping present values below 1 to 1.
+fn env_opt_usize(key: &str) -> Option<usize> {
+    env_opt_str(key, None)
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .map(|value| value.max(1))
+}
+
+/// Reads an optional seconds env var; `None` if unset, unparseable, or `0`.
+fn env_opt_secs(key: &str) -> Option<Duration> {
+    env_opt_str(key, None)
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|&value| value > 0)
+        .map(Duration::from_secs)
+}
+
+/// Reads an opt-in boolean env var (`1`, `true`, `yes` → true; everything else → false).
+fn env_bool(key: &str) -> bool {
+    env_opt_str(key, None)
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
 }
 
 /// Reads a seconds env var; absent/unparseable values fall back to the default,
@@ -481,9 +527,15 @@ mod tests {
             cpp_models: Vec::new(),
             global_concurrency: 4,
             model_concurrency: 1,
+            ollama_concurrency: None,
+            vllm_concurrency: None,
+            cpp_concurrency: None,
             max_queue_per_model: 32,
             wait_timeout: Duration::from_secs(120),
             upstream_timeout: Duration::from_secs(600),
+            upstream_max_duration: None,
+            allow_admin_passthrough: false,
+            require_inference_auth: false,
             dashboard_token: None,
             oidc: None,
             api_keys: ApiKeysConfig {
@@ -495,6 +547,7 @@ mod tests {
             async_jobs_ttl: Duration::from_secs(600),
             async_jobs_max: 512,
             async_jobs_max_body_bytes: 16 * 1024 * 1024,
+            async_jobs_max_total_bytes: 128 * 1024 * 1024,
             local_session_ttl_secs: 8 * 60 * 60,
         }
     }

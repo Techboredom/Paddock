@@ -206,9 +206,15 @@ Integration (`tests/async_persistence.rs` or extension of `tests/async_jobs.rs`)
   `cap × body cap` (default 8 GiB worst case) with no hard disk ceiling.
   Acceptable to ship (operator-controlled knobs); if 3.4 is ever scoped to
   large deployments, add a total-disk cap + LRU eviction. Not in scope here.
-- **Risk — write latency on completion.** One atomic write per completed job:
-  negligible at current scale. If the async path is ever used at high
-  throughput, batch or defer the write.
+- **Risk — write latency on completion.** Offload `AsyncStore::write` to
+  `tokio::task::spawn_blocking` rather than calling `fsync` synchronously
+  inside `CompletedJobs`'s mutex on a Tokio worker thread (a 16 MiB base64 JSON
+  write + `fsync` under the mutex would stall concurrent job polls/submits).
+- **Review note — TTL anchor vs long runs.** In-memory `CompletedJobs` now
+  measures terminal TTL from `completed_at` (so long reasoning runs still grant
+  the full TTL after completion) and enforces `PADDOCK_ASYNC_JOBS_MAX_TOTAL_BYTES`.
+  When implementing 3.4, prefer `completed_at_iso` for terminal TTL anchor and
+  carry the aggregate byte cap over to disk storage.
 - **Risk — restore on the request path.** Restore happens in `AppState::new`
   (before serving) — one pass over at most 512 files, bounded. Fine.
 

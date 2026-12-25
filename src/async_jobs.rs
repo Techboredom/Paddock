@@ -15,7 +15,7 @@
 //! never exposed.
 
 use std::collections::HashMap;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -30,9 +30,9 @@ use serde_json::json;
 use futures_util::StreamExt;
 
 use crate::proxy::{
-    error_json, extract_model, filter_headers, incompatible_endpoint_response, resolve_caller,
-    is_native_ollama_inference_path, queue_full_response, strip_authorization,
-    too_many_model_queues_response, unroutable_model_response, MAX_MODEL_NAME_LEN,
+    error_json, extract_model, filter_headers, queue_full_response, resolve_caller,
+    strip_authorization, too_many_model_queues_response, unroutable_model_response,
+    MAX_MODEL_NAME_LEN,
 };
 use crate::queue::{Job, SharedResponse};
 use crate::state::{CallerEvent, AppState, PendingJob};
@@ -170,19 +170,53 @@ fn iso_now() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
+#[derive(Debug, Default)]
+struct JobsInner {
+    map: HashMap<JobToken, AsyncJob>,
+    total_bytes: usize,
+}
+
 #[derive(Debug)]
 pub struct CompletedJobs {
-    map: Mutex<HashMap<JobToken, AsyncJob>>,
+    inner: Mutex<JobsInner>,
     cap: usize,
     ttl: Duration,
+    max_total_bytes: usize,
+    evicted_total: AtomicU64,
+}
+
+fn job_body_bytes(job: &AsyncJob) -> usize {
+    job.response.as_ref().map(|r| r.body.len()).unwrap_or(0)
+}
+
+fn is_terminal(status: AsyncJobStatus) -> bool {
+    matches!(status, AsyncJobStatus::Completed | AsyncJobStatus::Failed)
+}
+
+/// Expiry check:
+/// - `Running`: never expired while actively streaming from upstream; TTL
+///   begins once the job completes or fails (`completed_at`).
+/// - `Completed` / `Failed`: TTL measured from `completed_at` so long runs
+///   still give clients the full TTL after completion to retrieve results.
+/// - `Queued`: expires if still untouched after `ttl` (prevents orphaned rows).
+fn is_expired(job: &AsyncJob, ttl: Duration) -> bool {
+    match job.status {
+        AsyncJobStatus::Running => false,
+        AsyncJobStatus::Completed | AsyncJobStatus::Failed => {
+            job.completed_at.unwrap_or(job.updated_at).elapsed() > ttl
+        }
+        AsyncJobStatus::Queued => job.updated_at.elapsed() > ttl,
+    }
 }
 
 impl CompletedJobs {
-    pub fn new(cap: usize, ttl: Duration) -> Self {
+    pub fn new(cap: usize, ttl: Duration, max_total_bytes: usize) -> Self {
         Self {
-            map: Mutex::new(HashMap::new()),
+            inner: Mutex::new(JobsInner::default()),
             cap: cap.max(1),
             ttl,
+            max_total_bytes: max_total_bytes.max(1),
+            evicted_total: AtomicU64::new(0),
         }
     }
 
@@ -194,70 +228,178 @@ impl CompletedJobs {
         self.cap
     }
 
-    /// Inserts a new job. If the registry is full, the oldest entry by
-    /// `created_at` is evicted first.
-    pub fn insert(&self, job: AsyncJob) {
-        let mut guard = self.map.lock().unwrap_or_else(|p| p.into_inner());
-        if guard.len() >= self.cap {
-            if let Some(oldest) = guard
-                .iter()
-                .min_by_key(|(_, job)| job.created_at)
-                .map(|(token, _)| token.clone())
-            {
-                guard.remove(&oldest);
+    pub fn max_total_bytes(&self) -> usize {
+        self.max_total_bytes
+    }
+
+    pub fn total_bytes(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .total_bytes
+    }
+
+    pub fn evicted_total(&self) -> u64 {
+        self.evicted_total.load(Ordering::Relaxed)
+    }
+
+    fn prune_expired_locked(&self, inner: &mut JobsInner) {
+        let expired: Vec<JobToken> = inner
+            .map
+            .iter()
+            .filter(|(_, job)| is_expired(job, self.ttl))
+            .map(|(t, _)| t.clone())
+            .collect();
+        for token in expired {
+            if let Some(removed) = inner.map.remove(&token) {
+                inner.total_bytes = inner.total_bytes.saturating_sub(job_body_bytes(&removed));
             }
         }
-        guard.insert(job.token.clone(), job);
+    }
+
+    /// Evicts one entry, preferring oldest terminal (`Completed`/`Failed`)
+    /// jobs over live (`Queued`/`Running`) jobs. When `only_with_body` is true,
+    /// only entries holding buffered response bytes are considered.
+    fn evict_one_locked(
+        &self,
+        inner: &mut JobsInner,
+        exclude: Option<&str>,
+        only_with_body: bool,
+    ) -> bool {
+        let pick_terminal = inner
+            .map
+            .iter()
+            .filter(|(t, job)| {
+                exclude.map(|e| t.as_str() != e).unwrap_or(true)
+                    && is_terminal(job.status)
+                    && (!only_with_body || job_body_bytes(job) > 0)
+            })
+            .min_by_key(|(_, job)| job.completed_at.unwrap_or(job.updated_at))
+            .map(|(t, _)| t.clone());
+
+        let victim = pick_terminal.or_else(|| {
+            if only_with_body {
+                return None;
+            }
+            inner
+                .map
+                .iter()
+                .filter(|(t, _)| exclude.map(|e| t.as_str() != e).unwrap_or(true))
+                .min_by_key(|(_, job)| job.created_at)
+                .map(|(t, _)| t.clone())
+        });
+
+        let Some(token) = victim else {
+            return false;
+        };
+        if let Some(removed) = inner.map.remove(&token) {
+            inner.total_bytes = inner.total_bytes.saturating_sub(job_body_bytes(&removed));
+            self.evicted_total.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        false
+    }
+
+    /// Inserts a new job. Prunes expired entries first; if still at capacity,
+    /// evicts the oldest terminal entry (falling back to oldest created).
+    pub fn insert(&self, job: AsyncJob) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        self.prune_expired_locked(&mut inner);
+        while inner.map.len() >= self.cap {
+            if !self.evict_one_locked(&mut inner, None, false) {
+                break;
+            }
+        }
+        let body_len = job_body_bytes(&job);
+        if let Some(prev) = inner.map.insert(job.token.clone(), job) {
+            inner.total_bytes = inner.total_bytes.saturating_sub(job_body_bytes(&prev));
+        }
+        inner.total_bytes = inner.total_bytes.saturating_add(body_len);
     }
 
     /// Looks up a job by token. Expired (TTL elapsed) entries are evicted and
     /// treated as unknown — same contract as a foreign token.
     pub fn get(&self, token: &str) -> Option<AsyncJob> {
-        let mut guard = self.map.lock().unwrap_or_else(|p| p.into_inner());
-        let job = guard.get(token)?;
-        if job.created_at.elapsed() > self.ttl {
-            guard.remove(token);
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let expired = inner.map.get(token).map(|j| is_expired(j, self.ttl))?;
+        if expired {
+            if let Some(removed) = inner.map.remove(token) {
+                inner.total_bytes = inner.total_bytes.saturating_sub(job_body_bytes(&removed));
+            }
             return None;
         }
-        Some(job.clone())
+        inner.map.get(token).cloned()
     }
 
     /// Stores the buffered response and moves the job to `completed`.
+    /// Enforces the aggregate `max_total_bytes` cap by evicting oldest
+    /// completed/failed responses first.
     pub fn store_response(&self, token: &str, response: StoredResponse) {
-        let mut guard = self.map.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(job) = guard.get_mut(token) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        self.prune_expired_locked(&mut inner);
+        if !inner.map.contains_key(token) {
+            return;
+        }
+        let new_bytes = response.body.len();
+        let old_bytes = inner.map.get(token).map(job_body_bytes).unwrap_or(0);
+        inner.total_bytes = inner.total_bytes.saturating_sub(old_bytes);
+        while inner.total_bytes.saturating_add(new_bytes) > self.max_total_bytes {
+            if !self.evict_one_locked(&mut inner, Some(token), true) {
+                break;
+            }
+        }
+        if let Some(job) = inner.map.get_mut(token) {
             job.mark_completed(response);
+            inner.total_bytes = inner.total_bytes.saturating_add(new_bytes);
         }
     }
 
     /// Marks the job failed, storing a small error envelope as the response
     /// when one is present.
     pub fn mark_failed(&self, token: &str, reason: String, response: Option<StoredResponse>) {
-        let mut guard = self.map.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(job) = guard.get_mut(token) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        self.prune_expired_locked(&mut inner);
+        if !inner.map.contains_key(token) {
+            return;
+        }
+        let new_bytes = response.as_ref().map(|r| r.body.len()).unwrap_or(0);
+        let old_bytes = inner.map.get(token).map(job_body_bytes).unwrap_or(0);
+        inner.total_bytes = inner.total_bytes.saturating_sub(old_bytes);
+        while inner.total_bytes.saturating_add(new_bytes) > self.max_total_bytes {
+            if !self.evict_one_locked(&mut inner, Some(token), true) {
+                break;
+            }
+        }
+        if let Some(job) = inner.map.get_mut(token) {
             job.mark_failed(reason, response);
+            inner.total_bytes = inner.total_bytes.saturating_add(new_bytes);
         }
     }
 
     /// Removes and returns a job by token, or `None` for unknown/expired.
     pub fn delete(&self, token: &str) -> Option<AsyncJob> {
-        let mut guard = self.map.lock().unwrap_or_else(|p| p.into_inner());
-        let job = guard.get(token)?;
-        if job.created_at.elapsed() > self.ttl {
-            guard.remove(token);
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let expired = inner.map.get(token).map(|j| is_expired(j, self.ttl))?;
+        let removed = inner.map.remove(token)?;
+        inner.total_bytes = inner.total_bytes.saturating_sub(job_body_bytes(&removed));
+        if expired {
             return None;
         }
-        guard.remove(token)
+        Some(removed)
     }
 
     /// Transitions a job to `running` by its internal job id (the
     /// dispatcher's commit point). Returns true when such a job exists.
     pub fn mark_running_by_internal_id(&self, internal_id: u64) -> bool {
-        let mut guard = self.map.lock().unwrap_or_else(|p| p.into_inner());
-        let token = guard.iter().find(|(_, job)| job.internal_id == internal_id).map(|(t, _)| t.clone());
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let token = inner
+            .map
+            .iter()
+            .find(|(_, job)| job.internal_id == internal_id)
+            .map(|(t, _)| t.clone());
         match token {
             Some(token) => {
-                if let Some(job) = guard.get_mut(&token) {
+                if let Some(job) = inner.map.get_mut(&token) {
                     job.mark_running();
                     return true;
                 }
@@ -268,7 +410,7 @@ impl CompletedJobs {
     }
 
     pub fn size(&self) -> usize {
-        self.map.lock().unwrap_or_else(|p| p.into_inner()).len()
+        self.inner.lock().unwrap_or_else(|p| p.into_inner()).map.len()
     }
 }
 
@@ -317,17 +459,6 @@ pub async fn submit_job(
         return unroutable_model_response(&model, &state);
     };
 
-    // Native Ollama paths only exist on Ollama — same guard as sync.
-    if !backend.native_paths && is_native_ollama_inference_path(UPSTREAM_PATH) {
-        tracing::warn!(
-            model = %model,
-            backend = %backend.name,
-            path = UPSTREAM_PATH,
-            "endpoint not supported by routed backend"
-        );
-        return incompatible_endpoint_response(&model, &backend, UPSTREAM_PATH);
-    }
-
     let caller_resolution = match resolve_caller(&state, &headers) {
         Ok(resolution) => resolution,
         Err(response) => return response,
@@ -368,6 +499,16 @@ pub async fn submit_job(
     };
 
     let job_id = job.id;
+    let token = JobToken::generate();
+    let owner_subject = if caller.is_anonymous() {
+        None
+    } else {
+        Some(caller.subject.clone())
+    };
+    // Insert into the async registry and pending table BEFORE pushing to the
+    // queue so the dispatcher's `mark_running_by_internal_id` can never race
+    // ahead of registration on an uncongested queue.
+    state.async_jobs.insert(AsyncJob::new(token.clone(), job_id, owner_subject));
     state.register_pending(
         job.id,
         PendingJob {
@@ -384,6 +525,7 @@ pub async fn submit_job(
 
     if !queue.try_push(job, state.max_queue_per_model) {
         state.take_pending(job_id);
+        state.async_jobs.delete(token.as_str());
         state.metrics.rejected_total.fetch_add(1, Ordering::Relaxed);
         state.metrics.attribute(&caller, CallerEvent::Rejected);
         let depth = queue.depth();
@@ -397,14 +539,6 @@ pub async fn submit_job(
     }
     state.metrics.queued_total.fetch_add(1, Ordering::Relaxed);
     state.metrics.attribute(&caller, CallerEvent::Queued);
-
-    let token = JobToken::generate();
-    let owner_subject = if caller.is_anonymous() {
-        None
-    } else {
-        Some(caller.subject.clone())
-    };
-    state.async_jobs.insert(AsyncJob::new(token.clone(), job_id, owner_subject));
 
     let max_bytes = state.async_max_body_bytes;
     tokio::spawn(collect_job(
@@ -435,8 +569,10 @@ async fn collect_job(
     max_bytes: usize,
 ) {
     // Resolves exactly once — whoever completes the job (dispatcher forward,
-    // wait-timeout, admin cancellation). The slot always resolves.
-    let response = respond.wait().await;
+    // wait-timeout, admin cancellation).
+    let Some(response) = respond.wait().await else {
+        return;
+    };
     let status = response.status().as_u16();
     let content_type = response
         .headers()
@@ -665,13 +801,13 @@ mod tests {
 
     #[test]
     fn get_returns_none_for_unknown_token() {
-        let registry = CompletedJobs::new(4, Duration::from_secs(60));
+        let registry = CompletedJobs::new(4, Duration::from_secs(60), 1024 * 1024);
         assert!(registry.get("nope").is_none());
     }
 
     #[test]
     fn ttl_expiry_returns_none_and_evicts() {
-        let registry = CompletedJobs::new(4, Duration::from_millis(1));
+        let registry = CompletedJobs::new(4, Duration::from_millis(1), 1024 * 1024);
         let job = test_job("aaa");
         registry.insert(job.clone());
         assert!(registry.get("aaa").is_some());
@@ -682,7 +818,7 @@ mod tests {
 
     #[test]
     fn count_cap_evicts_oldest() {
-        let registry = CompletedJobs::new(2, Duration::from_secs(60));
+        let registry = CompletedJobs::new(2, Duration::from_secs(60), 1024 * 1024);
         let mut older = test_job("older");
         older.created_at = Instant::now() - Duration::from_secs(5);
         let newer = test_job("newer");

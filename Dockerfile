@@ -1,13 +1,16 @@
 # syntax=docker/dockerfile:1
 
 # ---- build -----------------------------------------------------------------
-FROM rust:slim-bookworm AS builder
+FROM rust:1.85-slim-bookworm AS builder
 
 WORKDIR /app
 
-# Manifests first so the dependency layer is cached across code-only changes.
+# Manifests + stub sources first so dependency compilation is cached across
+# code-only changes.
 COPY Cargo.toml Cargo.lock ./
-COPY src ./src
+RUN mkdir -p src \
+    && echo "" > src/lib.rs \
+    && echo "fn main() {}" > src/main.rs
 
 # Cache the cargo registry and build artifacts across builds.
 # Note: cache only /usr/local/cargo/registry — mounting over /usr/local/cargo
@@ -15,7 +18,13 @@ COPY src ./src
 # break the build with "cargo: not found".
 RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=cargo-target,target=/app/target \
-    cargo build --release --locked \
+    cargo build --release --locked
+
+COPY src ./src
+RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=cargo-target,target=/app/target \
+    touch src/lib.rs src/main.rs \
+    && cargo build --release --locked \
     && cp -p /app/target/release/paddock /app/paddock
 
 # ---- runtime ----------------------------------------------------------------

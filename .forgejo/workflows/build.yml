@@ -5,12 +5,12 @@
 # pull_request runs the test job and builds the image but does NOT push.
 #
 # Required repo configuration (Forgejo UI -> Repo -> Settings -> Actions):
+#   variables:
+#     REGISTRY           container registry host (e.g. registry.example.com:8443)
+#     IMAGE_NAME         full image path (e.g. registry.example.com:8443/paddock/paddock-server)
 #   secrets:
 #     REGISTRY_USERNAME  username or token used for docker login
 #     REGISTRY_PASSWORD  password or access token
-#
-# The image is pushed to: ctr.int.techboredom.com:8443/paddock/paddock-server
-# edit REGISTRY / IMAGE_NAME below to change it.
 #
 # The jobs run on the runner's docker label, which means the job runs on the
 # host (not inside a container) — the host needs node, docker CLI and the
@@ -60,8 +60,8 @@ on:
         default: "false"
 
 env:
-  REGISTRY: ctr.int.techboredom.com:8443
-  IMAGE_NAME: ctr.int.techboredom.com:8443/paddock/paddock-server
+  REGISTRY: ${{ vars.REGISTRY }}
+  IMAGE_NAME: ${{ vars.IMAGE_NAME }}
 
 jobs:
   test:
@@ -83,6 +83,12 @@ jobs:
           # shell instances are per-step; source rustup's env each time
           . "$HOME/.cargo/env" 2>/dev/null || true
           cargo --version
+
+      - name: Run cargo clippy
+        run: |
+          set -euo pipefail
+          . "$HOME/.cargo/env" 2>/dev/null || true
+          cargo clippy --locked --all-targets -- -D warnings
 
       - name: Run cargo test
         run: |
@@ -163,19 +169,25 @@ jobs:
         uses: docker/setup-buildx-action@v3
         with:
           # Use the host Docker daemon driver so Buildx inherits any internal
-          # CA certificates / registry configuration for ctr.int.techboredom.com:8443.
+          # CA certificates / registry configuration.
           driver: docker
 
-      - name: Check registry credentials
-        # Fail fast with a clear message instead of the cryptic
-        # "::error::Password required" from the login action when the
-        # secrets are not configured yet.
+      - name: Check registry configuration and credentials
+        # Fail fast with a clear message instead of a cryptic login error
+        # when repo variables or secrets are not configured yet.
         if: github.event_name != 'pull_request'
         env:
           REGISTRY_USERNAME: ${{ secrets.REGISTRY_USERNAME }}
           REGISTRY_PASSWORD: ${{ secrets.REGISTRY_PASSWORD }}
         run: |
           set -euo pipefail
+          if [[ -z "${REGISTRY:-}" || -z "${IMAGE_NAME:-}" ]]; then
+            echo "ERROR: REGISTRY / IMAGE_NAME repo variables are not set."
+            echo "Add repo variables in Forgejo UI (Repo -> Settings -> Actions -> Variables):"
+            echo "  REGISTRY"
+            echo "  IMAGE_NAME"
+            exit 1
+          fi
           if [[ -z "${REGISTRY_USERNAME:-}" || -z "${REGISTRY_PASSWORD:-}" ]]; then
             echo "ERROR: registry credentials are not set."
             echo "Add the repo secrets in the Forgejo UI (Repo -> Settings -> Actions):"
@@ -183,7 +195,7 @@ jobs:
             echo "  REGISTRY_PASSWORD"
             exit 1
           fi
-          echo "registry credentials present"
+          echo "registry configuration and credentials present"
 
       - name: Log in to container registry
         if: github.event_name != 'pull_request'
