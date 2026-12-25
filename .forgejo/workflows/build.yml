@@ -82,7 +82,11 @@ jobs:
           fi
           # shell instances are per-step; source rustup's env each time
           . "$HOME/.cargo/env" 2>/dev/null || true
+          if ! cargo clippy --version >/dev/null 2>&1; then
+            rustup component add clippy
+          fi
           cargo --version
+          cargo clippy --version
 
       - name: Run cargo clippy
         run: |
