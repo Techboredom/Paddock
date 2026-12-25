@@ -210,11 +210,14 @@ async fn v1_models_aggregates_and_filters_across_backends_without_ollama() {
     assert_eq!(v["object"], "list");
     let data = v["data"].as_array().unwrap();
     let ids: Vec<&str> = data.iter().filter_map(|m| m["id"].as_str()).collect();
-    assert_eq!(ids, vec!["deepseek-r1", "qwen-32b"]);
+    // Only models that are BOTH routable AND currently reported as available
+    // by the upstream backend are advertised (unavailable/scaled-down models
+    // like `deepseek-r1` and unroutable models like `unlisted-on-vllm` are omitted).
+    assert_eq!(ids, vec!["qwen-32b"]);
     let qwen = data.iter().find(|m| m["id"] == "qwen-32b").unwrap();
     assert_eq!(qwen["max_model_len"], 131072, "upstream metadata preserved");
 
-    // Single-model lookup works for served model and 404s for unroutable model.
+    // Single-model lookup works for served model and 404s for unavailable or unroutable models.
     let (status, _, body) = send(
         app.clone(),
         Request::builder().uri("/v1/models/qwen-32b").body(Body::empty()).unwrap(),
@@ -223,6 +226,13 @@ async fn v1_models_aggregates_and_filters_across_backends_without_ollama() {
     assert_eq!(status, StatusCode::OK, "single model lookup: {body}");
     let single: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(single["max_model_len"], 131072);
+
+    let (status, _, _) = send(
+        app.clone(),
+        Request::builder().uri("/v1/models/deepseek-r1").body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "unavailable configured model must 404");
 
     let (status, _, _) = send(
         app,

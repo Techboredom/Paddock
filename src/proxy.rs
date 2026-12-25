@@ -562,8 +562,9 @@ pub async fn health() -> Json<serde_json::Value> {
 }
 
 /// `GET /v1/models` — aggregates OpenAI-compatible model listings across all
-/// configured backends (Ollama, vLLM, llama.cpp), filtered to the models each
-/// backend actually serves according to Paddock's routing table.
+/// configured backends (Ollama, vLLM, llama.cpp), filtered to models that are
+/// both currently reported as available by their upstream backend and routed
+/// to that backend in Paddock's routing table.
 pub async fn models_list(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -597,20 +598,6 @@ pub async fn models_list(
                 .is_some_and(|routed| Arc::ptr_eq(&routed, backend));
             if routes_here && seen.insert(id.to_string()) {
                 data.push(item);
-            }
-        }
-        // For reachable named backends, synthesize minimal OpenAI entries for
-        // any explicitly configured model not returned in the upstream list so
-        // discovery stays consistent with routing.
-        if !backend.catch_all {
-            for model in &backend.models {
-                if seen.insert(model.clone()) {
-                    data.push(json!({
-                        "id": model,
-                        "object": "model",
-                        "owned_by": backend.name,
-                    }));
-                }
             }
         }
     }
@@ -653,14 +640,6 @@ pub async fn model_get(
         .find(|item| item.get("id").and_then(|v| v.as_str()) == Some(id.as_str()))
     {
         return Json(found).into_response();
-    }
-    if !backend.catch_all && backend.models.iter().any(|m| m == &id) {
-        return Json(json!({
-            "id": id,
-            "object": "model",
-            "owned_by": backend.name,
-        }))
-        .into_response();
     }
     error_json(StatusCode::NOT_FOUND, format!("model '{id}' not found"))
 }
