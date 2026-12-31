@@ -91,6 +91,8 @@ fn test_config(addr: SocketAddr) -> Config {
         ollama_concurrency: None,
         vllm_concurrency: None,
         cpp_concurrency: None,
+        model_concurrency_overrides: std::collections::HashMap::new(),
+        concurrency_file: None,
         max_queue_per_model: 16,
         wait_timeout: Duration::from_secs(30),
         upstream_timeout: Duration::from_secs(30),
@@ -441,4 +443,154 @@ async fn per_user_section_carries_eviction_hint_element() {
 
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("id=\"per-user-hint\""), "eviction hint element present; body={body}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrency_api_reads_sets_and_resets_model_overrides() {
+    let addr = spawn(ollama_mock()).await;
+    let mut cfg = test_config(addr);
+    cfg.global_concurrency = 6;
+    cfg.model_concurrency = 1;
+    cfg.ollama_concurrency = Some(2);
+    cfg.model_concurrency_overrides
+        .insert("seed:8b".into(), 3);
+    let app = build_router(Arc::new(AppState::new(cfg).unwrap()));
+
+    // Initial state shows global, default, backends, and seeded override.
+    let (status, body) = send(app.clone(), get_request("/dashboard/api/concurrency")).await;
+    assert_eq!(status, StatusCode::OK);
+    let val: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(val["global"], 6);
+    assert_eq!(val["default_model"], 1);
+    assert_eq!(val["overrides"].as_array().unwrap().len(), 1);
+    assert_eq!(val["overrides"][0]["model"], "seed:8b");
+    assert_eq!(val["overrides"][0]["concurrency"], 3);
+    assert_eq!(val["overrides"][0]["default_concurrency"], 2);
+    assert_eq!(val["overrides"][0]["backend"], "ollama");
+
+    // Touch a model so its queue exists and reports its limit in /dashboard/api/queues.
+    let (status, _) = send(app.clone(), chat_request("Qwen/Qwen2.5-32B")).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = send(app.clone(), get_request("/dashboard/api/queues")).await;
+    assert_eq!(status, StatusCode::OK);
+    let queues: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(queues["queues"][0]["concurrency"], 2);
+
+    // PUT override for model with slash in name updates live queue immediately.
+    let put_req = Request::builder()
+        .method(Method::PUT)
+        .uri("/dashboard/api/concurrency/overrides")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({ "model": "Qwen/Qwen2.5-32B", "concurrency": 5 }).to_string(),
+        ))
+        .unwrap();
+    let (status, body) = send(app.clone(), put_req).await;
+    assert_eq!(status, StatusCode::OK, "body={body}");
+    let updated: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(updated["model"], "Qwen/Qwen2.5-32B");
+    assert_eq!(updated["concurrency"], 5);
+
+    let (status, body) = send(app.clone(), get_request("/dashboard/api/queues")).await;
+    assert_eq!(status, StatusCode::OK);
+    let queues: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(queues["queues"][0]["concurrency"], 5);
+
+    // Validation errors: empty model and 0 concurrency.
+    for bad in [
+        json!({ "model": "   ", "concurrency": 2 }),
+        json!({ "model": "llama3:8b", "concurrency": 0 }),
+    ] {
+        let req = Request::builder()
+            .method(Method::PUT)
+            .uri("/dashboard/api/concurrency/overrides")
+            .header("content-type", "application/json")
+            .body(Body::from(bad.to_string()))
+            .unwrap();
+        let (status, _) = send(app.clone(), req).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    // DELETE removes override and reverts live queue back to backend default (2).
+    let del_req = Request::builder()
+        .method(Method::DELETE)
+        .uri("/dashboard/api/concurrency/overrides?model=Qwen%2FQwen2.5-32B")
+        .body(Body::empty())
+        .unwrap();
+    let (status, body) = send(app.clone(), del_req).await;
+    assert_eq!(status, StatusCode::OK, "body={body}");
+    let removed: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(removed["removed"], true);
+    assert_eq!(removed["concurrency"], 2);
+
+    let (status, body) = send(app.clone(), get_request("/dashboard/api/queues")).await;
+    assert_eq!(status, StatusCode::OK);
+    let queues: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(queues["queues"][0]["concurrency"], 2);
+
+    // Deleting a non-existent override returns 404.
+    let del_missing = Request::builder()
+        .method(Method::DELETE)
+        .uri("/dashboard/api/concurrency/overrides?model=nonexistent")
+        .body(Body::empty())
+        .unwrap();
+    let (status, _) = send(app, del_missing).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrency_api_persists_runtime_overrides_across_restarts() {
+    let dir = std::env::temp_dir().join(format!(
+        "paddock-dashboard-concurrency-persist-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("concurrency.json");
+
+    let addr = spawn(ollama_mock()).await;
+    let mut cfg = test_config(addr);
+    cfg.global_concurrency = 6;
+    cfg.model_concurrency_overrides.insert("seed:8b".into(), 2);
+    cfg.concurrency_file = Some(file.clone());
+
+    // Boot 1: verify persisted=true, set a new override, and remove the seeded one.
+    let app1 = build_router(Arc::new(AppState::new(cfg.clone()).unwrap()));
+    let (status, body) = send(app1.clone(), get_request("/dashboard/api/concurrency")).await;
+    assert_eq!(status, StatusCode::OK);
+    let val: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(val["persisted"], true);
+    assert_eq!(val["overrides"].as_array().unwrap().len(), 1);
+
+    let put_req = Request::builder()
+        .method(Method::PUT)
+        .uri("/dashboard/api/concurrency/overrides")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({ "model": "llama3:8b", "concurrency": 4 }).to_string(),
+        ))
+        .unwrap();
+    let (status, _) = send(app1.clone(), put_req).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let del_req = Request::builder()
+        .method(Method::DELETE)
+        .uri("/dashboard/api/concurrency/overrides?model=seed%3A8b")
+        .body(Body::empty())
+        .unwrap();
+    let (status, _) = send(app1, del_req).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Boot 2: fresh AppState with the same file + original env seed.
+    let app2 = build_router(Arc::new(AppState::new(cfg).unwrap()));
+    let (status, body) = send(app2, get_request("/dashboard/api/concurrency")).await;
+    assert_eq!(status, StatusCode::OK);
+    let val: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(val["persisted"], true);
+    let overrides = val["overrides"].as_array().unwrap();
+    assert_eq!(overrides.len(), 1, "only runtime override survives: {body}");
+    assert_eq!(overrides[0]["model"], "llama3:8b");
+    assert_eq!(overrides[0]["concurrency"], 4);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

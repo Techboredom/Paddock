@@ -23,6 +23,8 @@ async fn main() -> Result<()> {
         cpp_url = ?cfg.cpp_url,
         global_concurrency = cfg.global_concurrency,
         model_concurrency = cfg.model_concurrency,
+        model_concurrency_overrides = ?cfg.model_concurrency_overrides,
+        concurrency_file = ?cfg.concurrency_file,
         max_queue_per_model = cfg.max_queue_per_model,
         wait_timeout_secs = cfg.wait_timeout.as_secs(),
         dashboard_auth = cfg.dashboard_token.is_some(),

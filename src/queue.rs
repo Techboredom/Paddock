@@ -9,7 +9,7 @@ use axum::body::Bytes;
 use axum::http::{HeaderMap, Method};
 use axum::response::Response;
 use futures_core::stream::Stream;
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Notify, OwnedSemaphorePermit};
 
 use crate::config::Backend;
 use crate::state::{CallerEvent, CallerIdentity, AppState, Metrics};
@@ -179,6 +179,8 @@ pub struct Job {
 pub struct QueueStats {
     pub backend: String,
     pub model: String,
+    /// Effective per-model concurrency limit for this queue.
+    pub concurrency: usize,
     pub waiting: usize,
     pub active: usize,
     pub enqueued: u64,
@@ -191,6 +193,32 @@ pub struct QueueStats {
     pub total_wait_ms: u128,
 }
 
+#[derive(Debug)]
+struct SlotState {
+    limit: usize,
+    in_use: usize,
+}
+
+/// RAII concurrency slot held while a request is in flight for a model queue.
+/// Dropping it releases the slot and wakes the queue's dispatcher.
+#[derive(Debug)]
+pub(crate) struct ModelSlotPermit {
+    queue: Arc<ModelQueue>,
+}
+
+impl Drop for ModelSlotPermit {
+    fn drop(&mut self) {
+        let mut slots = self
+            .queue
+            .slots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        slots.in_use = slots.in_use.saturating_sub(1);
+        drop(slots);
+        self.queue.slot_freed.notify_one();
+    }
+}
+
 /// FIFO queue for a single (backend, model) pair with a bounded in-flight count.
 #[derive(Debug)]
 pub struct ModelQueue {
@@ -199,7 +227,8 @@ pub struct ModelQueue {
     pub backend: String,
     queue: Mutex<VecDeque<Job>>,
     notified: Notify,
-    sem: Arc<Semaphore>,
+    slots: Mutex<SlotState>,
+    slot_freed: Notify,
     /// Jobs currently waiting in the queue.
     depth: AtomicUsize,
     /// Jobs popped by the dispatcher that are currently waiting for semaphore slots.
@@ -226,7 +255,11 @@ impl ModelQueue {
             backend,
             queue: Mutex::new(VecDeque::new()),
             notified: Notify::new(),
-            sem: Arc::new(Semaphore::new(concurrency.max(1))),
+            slots: Mutex::new(SlotState {
+                limit: concurrency.max(1),
+                in_use: 0,
+            }),
+            slot_freed: Notify::new(),
             depth: AtomicUsize::new(0),
             dispatching: AtomicUsize::new(0),
             active: AtomicUsize::new(0),
@@ -293,6 +326,55 @@ impl ModelQueue {
         self.active.load(Ordering::SeqCst)
     }
 
+    /// Returns this queue's current concurrency limit (always ≥ 1).
+    pub fn concurrency(&self) -> usize {
+        self.slots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .limit
+    }
+
+    /// Updates this queue's concurrency limit at runtime (clamped to ≥ 1).
+    /// Raising the limit wakes the dispatcher immediately; lowering it lets
+    /// in-flight requests finish naturally before admitting new work.
+    pub fn set_concurrency(&self, limit: usize) {
+        let limit = limit.max(1);
+        let mut slots = self
+            .slots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let increased = limit > slots.limit;
+        slots.limit = limit;
+        drop(slots);
+        if increased {
+            self.slot_freed.notify_one();
+        }
+    }
+
+    /// Acquires one concurrency slot from this queue, waiting until
+    /// `in_use < limit`. Cancellation-safe: dropping the future before it
+    /// resolves never leaks a slot.
+    pub(crate) async fn acquire_slot(self: &Arc<Self>) -> ModelSlotPermit {
+        loop {
+            let notified = self.slot_freed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut slots = self
+                    .slots
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if slots.in_use < slots.limit {
+                    slots.in_use += 1;
+                    return ModelSlotPermit {
+                        queue: Arc::clone(self),
+                    };
+                }
+            }
+            notified.await;
+        }
+    }
+
     /// Records a successfully dispatched job's wait time.
     pub fn record_wait_and_served(&self, wait_ms: u128) {
         self.served.fetch_add(1, Ordering::SeqCst);
@@ -337,6 +419,7 @@ impl ModelQueue {
         QueueStats {
             backend: self.backend.clone(),
             model: self.name.clone(),
+            concurrency: self.concurrency(),
             waiting: self.depth(),
             active: self.active(),
             enqueued: self.enqueued.load(Ordering::SeqCst),
@@ -417,10 +500,10 @@ pub fn spawn_dispatcher(state: Arc<AppState>, queue: Arc<ModelQueue>) {
             // global slot while blocked on its own concurrency cap, and the
             // strict per-model → global ordering is deadlock-free.
             let model = tokio::select! {
-                res = tokio::time::timeout(remaining, queue.sem.clone().acquire_owned()) => {
+                res = tokio::time::timeout(remaining, queue.acquire_slot()) => {
                     match res {
-                        Ok(Ok(permit)) => permit,
-                        _ => {
+                        Ok(permit) => permit,
+                        Err(_) => {
                             queue.dispatching.fetch_sub(1, Ordering::SeqCst);
                             reject_wait_timeout(&state, job);
                             continue;
@@ -519,7 +602,7 @@ async fn forward(
     queue: Arc<ModelQueue>,
     job: Job,
     global: OwnedSemaphorePermit,
-    model: OwnedSemaphorePermit,
+    model: ModelSlotPermit,
 ) {
     let url = format!("{}{}", job.backend.base_url, job.path);
     let mut request = state.upstream.request(job.method, &url);
@@ -586,7 +669,7 @@ pub(crate) struct StreamingBody<S> {
     /// Bounded tail of the stream, used to recover token usage at the end.
     tail: Vec<u8>,
     /// The permits are held for the full lifetime of the stream.
-    _permits: (Option<OwnedSemaphorePermit>, Option<OwnedSemaphorePermit>),
+    _permits: (Option<OwnedSemaphorePermit>, Option<ModelSlotPermit>),
 }
 
 /// How much of the stream's tail to keep for token-usage parsing.
@@ -597,7 +680,7 @@ impl<S> StreamingBody<S> {
         inner: S,
         metrics: Arc<Metrics>,
         queue: Option<Arc<ModelQueue>>,
-        permits: (Option<OwnedSemaphorePermit>, Option<OwnedSemaphorePermit>),
+        permits: (Option<OwnedSemaphorePermit>, Option<ModelSlotPermit>),
         user: CallerIdentity,
     ) -> Self {
         Self {
@@ -843,5 +926,39 @@ mod tests {
         assert!(queue.remove_waiting_job(1).is_some());
         assert!(queue.try_close_if_idle());
         assert!(!queue.try_push(test_job(), 2));
+    }
+
+    #[tokio::test]
+    async fn set_concurrency_dynamically_raises_and_lowers_slots() {
+        let queue = Arc::new(ModelQueue::new("test".into(), "ollama".into(), 1));
+        let p1 = queue.acquire_slot().await;
+
+        // With limit 1, a second acquire waits until limit is raised.
+        let q_clone = Arc::clone(&queue);
+        let waiter = tokio::spawn(async move { q_clone.acquire_slot().await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!waiter.is_finished(), "second acquire should block at limit 1");
+
+        queue.set_concurrency(2);
+        let p2 = tokio::time::timeout(Duration::from_millis(200), waiter)
+            .await
+            .expect("raising limit unblocks waiter")
+            .unwrap();
+
+        // Lowering limit to 1 while 2 permits are held blocks new acquires until both drop.
+        queue.set_concurrency(1);
+        let q_clone = Arc::clone(&queue);
+        let waiter2 = tokio::spawn(async move { q_clone.acquire_slot().await });
+        drop(p1);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            !waiter2.is_finished(),
+            "dropping 1 of 2 permits still leaves 1 in use at limit 1"
+        );
+        drop(p2);
+        let _p3 = tokio::time::timeout(Duration::from_millis(200), waiter2)
+            .await
+            .expect("dropping remaining permit unblocks waiter2")
+            .unwrap();
     }
 }

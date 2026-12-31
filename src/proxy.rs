@@ -14,7 +14,7 @@ use serde_json::json;
 use tokio::sync::OwnedSemaphorePermit;
 
 use crate::config::Backend;
-use crate::queue::{Job, ModelQueue, SharedResponse, StreamingBody};
+use crate::queue::{Job, ModelQueue, ModelSlotPermit, SharedResponse, StreamingBody};
 use crate::state::{CallerEvent, CallerIdentity, AppState, Metrics};
 
 /// Maximum length in bytes of a `model` identifier accepted from a request body.
@@ -453,7 +453,7 @@ pub(crate) fn upstream_response(
     queue: Option<Arc<ModelQueue>>,
     upstream: reqwest::Response,
     extra_headers: Vec<(String, String)>,
-    permits: (Option<OwnedSemaphorePermit>, Option<OwnedSemaphorePermit>),
+    permits: (Option<OwnedSemaphorePermit>, Option<ModelSlotPermit>),
     user: &CallerIdentity,
 ) -> Response {
     let status = upstream.status();

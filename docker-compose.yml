@@ -12,6 +12,8 @@ services:
       OLLAMA_URL: http://host.docker.internal:11434
       # PADDOCK_GLOBAL_CONCURRENCY: "4"
       # PADDOCK_MODEL_CONCURRENCY: "1"
+      # PADDOCK_MODEL_CONCURRENCY_OVERRIDES: "llama3:8b=4,qwen2.5:72b=1"
+      # PADDOCK_CONCURRENCY_FILE: "/var/lib/paddock/concurrency.json"
       # PADDOCK_MAX_QUEUE_PER_MODEL: "32"
       # PADDOCK_QUEUE_WAIT_TIMEOUT_SECS: "120"
       # Named backends (optional — Ollama is no longer required):

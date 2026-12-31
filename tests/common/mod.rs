@@ -225,6 +225,8 @@ pub fn test_config(issuer: &str, token: Option<&str>) -> Config {
         ollama_concurrency: None,
         vllm_concurrency: None,
         cpp_concurrency: None,
+        model_concurrency_overrides: std::collections::HashMap::new(),
+        concurrency_file: None,
         max_queue_per_model: 4,
         wait_timeout: Duration::from_secs(10),
         upstream_timeout: Duration::from_secs(10),

@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use axum::body::Body;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -117,12 +117,30 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
     <table>
       <thead><tr>
         <th>Backend</th><th>Model</th>
-        <th class="num">Waiting</th><th class="num">Active</th>
+        <th class="num">Waiting</th><th class="num">Active</th><th class="num">Limit</th>
         <th class="num">Enqueued</th><th class="num">Served</th><th class="num">Cancelled</th>
         <th class="num">Avg wait</th><th class="num">Max wait</th>
       </tr></thead>
       <tbody id="queues-body"></tbody>
     </table>
+  </section>
+
+  <section id="concurrency-section">
+    <h2>Model concurrency <span class="pill" id="concurrency-role-pill" style="display:none">operator</span></h2>
+    <div class="hint" id="concurrency-summary" style="margin-bottom:10px"></div>
+    <form id="concurrency-form" class="user-create" style="display:none">
+      <input id="concurrency-model" type="text" placeholder="model name (e.g. llama3:8b)" list="known-models" required>
+      <datalist id="known-models"></datalist>
+      <input id="concurrency-limit" type="number" min="1" step="1" placeholder="limit" value="1" required style="width:100px">
+      <button type="submit" class="user-add">Set override</button>
+    </form>
+    <table>
+      <thead><tr>
+        <th>Model</th><th>Backend</th><th class="num">Override</th><th class="num">Default</th><th></th>
+      </tr></thead>
+      <tbody id="concurrency-body"></tbody>
+    </table>
+    <div id="concurrency-status" class="empty"></div>
   </section>
 
   <section>
@@ -296,17 +314,18 @@ async function refreshBackends() {
   } catch (_) {}
 }
 
-async function refresh() {
-  if (document.hidden) return;
+async function refresh(force = false) {
+  if (document.hidden && !force) return;
   if (!currentUser) {
     await loadMe();
   }
   showError(null);
   try {
-    const [queues, jobs, usage] = await Promise.all([
+    const [queues, jobs, usage, concurrency] = await Promise.all([
       fetchJson("/dashboard/api/queues"),
       fetchJson("/dashboard/api/jobs"),
       fetchJson("/dashboard/api/usage"),
+      fetchJson("/dashboard/api/concurrency"),
     ]);
 
     const t = queues.totals;
@@ -317,7 +336,7 @@ async function refresh() {
     $("card-completion").textContent = fmtInt(usage.totals.completion);
 
     const qb = $("queues-body"); qb.replaceChildren();
-    if (!queues.queues.length) { qb.appendChild(emptyRow(9, "No queues yet (no requests observed since startup)")); }
+    if (!queues.queues.length) { qb.appendChild(emptyRow(10, "No queues yet (no requests observed since startup)")); }
     for (const q of queues.queues) {
       const tr = document.createElement("tr");
       const cells = [q.backend, q.model];
@@ -326,7 +345,7 @@ async function refresh() {
         td.textContent = text;
         tr.appendChild(td);
       }
-      for (const val of [q.waiting, q.active, q.enqueued, q.served, q.cancelled]) {
+      for (const val of [q.waiting, q.active, q.concurrency, q.enqueued, q.served, q.cancelled]) {
         const td = document.createElement("td");
         td.className = "num";
         td.textContent = fmtInt(val);
@@ -340,6 +359,8 @@ async function refresh() {
       }
       qb.appendChild(tr);
     }
+
+    renderConcurrency(concurrency, queues.queues, usage.per_model);
 
     const jb = $("jobs-body"); jb.replaceChildren();
     if (!jobs.jobs.length) { jb.appendChild(emptyRow(6, "No jobs waiting")); }
@@ -861,9 +882,144 @@ async function cancelJob(id, button) {
   } finally {
     button.disabled = false;
     button.textContent = "Cancel";
-    refresh();
+    refresh(true);
   }
 }
+
+function renderConcurrency(concurrency, queuesList, usageList) {
+  const canEdit = !currentUser || currentUser.role === "operator" || currentUser.role === "admin";
+  $("concurrency-form").style.display = canEdit ? "flex" : "none";
+  $("concurrency-role-pill").style.display = canEdit ? "inline-block" : "none";
+
+  const backendSummary = (concurrency.backends || [])
+    .map((b) => b.name + ": " + b.model_concurrency)
+    .join(" · ");
+  const persistenceNote = concurrency.persisted
+    ? " — overrides apply immediately and persist across restarts."
+    : " — runtime overrides apply immediately (in-memory only; set PADDOCK_CONCURRENCY_FILE to persist across restarts).";
+  $("concurrency-summary").textContent =
+    "Global cap: " + concurrency.global +
+    " · Default per-model: " + concurrency.default_model +
+    (backendSummary ? " · " + backendSummary : "") +
+    persistenceNote;
+
+  const known = new Set();
+  for (const q of queuesList || []) { if (q.model) known.add(q.model); }
+  for (const u of usageList || []) { if (u.model) known.add(u.model); }
+  for (const o of concurrency.overrides || []) { if (o.model) known.add(o.model); }
+  for (const b of concurrency.backends || []) {
+    for (const m of b.models || []) { if (m) known.add(m); }
+  }
+  const datalist = $("known-models");
+  datalist.replaceChildren();
+  for (const model of Array.from(known).sort()) {
+    const opt = document.createElement("option");
+    opt.value = model;
+    datalist.appendChild(opt);
+  }
+
+  const body = $("concurrency-body");
+  body.replaceChildren();
+  const overrides = concurrency.overrides || [];
+  if (!overrides.length) {
+    body.appendChild(emptyRow(5, "No per-model overrides set (models use their backend default)"));
+    return;
+  }
+  for (const o of overrides) {
+    const tr = document.createElement("tr");
+    const tdModel = document.createElement("td");
+    tdModel.textContent = o.model;
+    tr.appendChild(tdModel);
+
+    const tdBackend = document.createElement("td");
+    tdBackend.textContent = o.backend || "unrouted";
+    tr.appendChild(tdBackend);
+
+    const tdLimit = document.createElement("td");
+    tdLimit.className = "num";
+    tdLimit.textContent = fmtInt(o.concurrency);
+    tr.appendChild(tdLimit);
+
+    const tdDefault = document.createElement("td");
+    tdDefault.className = "num";
+    tdDefault.textContent = fmtInt(o.default_concurrency);
+    tr.appendChild(tdDefault);
+
+    const tdAction = document.createElement("td");
+    if (canEdit) {
+      const editBtn = document.createElement("button");
+      editBtn.type = "button";
+      editBtn.className = "user-pw";
+      editBtn.textContent = "Edit";
+      editBtn.addEventListener("click", () => {
+        $("concurrency-model").value = o.model;
+        $("concurrency-limit").value = String(o.concurrency);
+        $("concurrency-limit").focus();
+      });
+      tdAction.appendChild(editBtn);
+
+      const resetBtn = document.createElement("button");
+      resetBtn.type = "button";
+      resetBtn.className = "user-del";
+      resetBtn.textContent = "Reset";
+      resetBtn.addEventListener("click", () => deleteConcurrencyOverride(o.model, resetBtn));
+      tdAction.appendChild(resetBtn);
+    }
+    tr.appendChild(tdAction);
+    body.appendChild(tr);
+  }
+}
+
+async function deleteConcurrencyOverride(model, button) {
+  button.disabled = true;
+  button.textContent = "Resetting…";
+  $("concurrency-status").textContent = "";
+  try {
+    const res = await fetch(
+      "/dashboard/api/concurrency/overrides?model=" + encodeURIComponent(model),
+      { method: "DELETE" },
+    );
+    if (!res.ok) throw new Error(await res.text() || ("HTTP " + res.status));
+    $("concurrency-status").textContent = "Reset " + model + " to backend default.";
+  } catch (err) {
+    $("concurrency-status").textContent = "Reset failed: " + err.message;
+  } finally {
+    button.disabled = false;
+    button.textContent = "Reset";
+    refresh(true);
+  }
+}
+
+$("concurrency-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const model = $("concurrency-model").value.trim();
+  const concurrency = parseInt($("concurrency-limit").value, 10);
+  const button = event.target.querySelector("button");
+  if (!model || !Number.isInteger(concurrency) || concurrency < 1) {
+    $("concurrency-status").textContent = "Enter a model name and a concurrency limit of at least 1.";
+    return;
+  }
+  button.disabled = true;
+  button.textContent = "Saving…";
+  $("concurrency-status").textContent = "";
+  try {
+    const res = await fetch("/dashboard/api/concurrency/overrides", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model, concurrency }),
+    });
+    if (!res.ok) throw new Error(await res.text() || ("HTTP " + res.status));
+    $("concurrency-model").value = "";
+    $("concurrency-limit").value = "1";
+    $("concurrency-status").textContent = "Updated " + model + " concurrency to " + concurrency + ".";
+  } catch (err) {
+    $("concurrency-status").textContent = "Save failed: " + err.message;
+  } finally {
+    button.disabled = false;
+    button.textContent = "Set override";
+    refresh(true);
+  }
+});
 
 $("rotate-key-form").addEventListener("submit", async (event) => {
   event.preventDefault();
@@ -923,8 +1079,8 @@ document.addEventListener("visibilitychange", () => {
   if (!document.hidden) refresh();
 });
 
-refresh();
-setInterval(refresh, 2000);
+refresh(true);
+setInterval(() => refresh(false), 2000);
 </script>
 </body>
 </html>
@@ -1074,6 +1230,237 @@ pub async fn me_change_password(
     }
 }
 
+/// `GET /dashboard/api/concurrency` — global cap, per-backend defaults, and
+/// active per-model concurrency overrides. Readable by any viewer+.
+pub async fn concurrency_status(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let backends: Vec<Value> = state
+        .all_backends()
+        .into_iter()
+        .map(|b| {
+            json!({
+                "name": b.name,
+                "model_concurrency": b.model_concurrency,
+                "models": b.models,
+            })
+        })
+        .collect();
+
+    let mut overrides: Vec<(String, usize)> = state
+        .model_concurrency_overrides()
+        .into_iter()
+        .collect();
+    overrides.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let overrides_json: Vec<Value> = overrides
+        .into_iter()
+        .map(|(model, concurrency)| {
+            let backend = state.select_backend(&model).map(|b| b.name.clone());
+            let default_concurrency = state.default_concurrency_for(&model);
+            json!({
+                "model": model,
+                "backend": backend,
+                "concurrency": concurrency,
+                "default_concurrency": default_concurrency,
+            })
+        })
+        .collect();
+
+    Json(json!({
+        "global": state.global_concurrency,
+        "default_model": state.model_concurrency,
+        "persisted": state.concurrency_persisted(),
+        "backends": backends,
+        "overrides": overrides_json,
+    }))
+}
+
+#[derive(Deserialize)]
+pub struct SetConcurrencyOverrideBody {
+    pub model: String,
+    pub concurrency: usize,
+}
+
+#[derive(Deserialize)]
+pub struct DeleteConcurrencyOverrideQuery {
+    pub model: String,
+}
+
+/// `PUT /dashboard/api/concurrency/overrides` — sets or updates a per-model
+/// concurrency override at runtime and applies it immediately to any live
+/// queue for that model. Requires operator+.
+pub async fn set_model_concurrency_override(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<SetConcurrencyOverrideBody>,
+) -> Response {
+    if let Err(res) = require_operator(&state, &headers) {
+        return res;
+    }
+    let model = body.model.trim();
+    if model.is_empty()
+        || model.len() > crate::proxy::MAX_MODEL_NAME_LEN
+        || model.chars().any(|c| c.is_control())
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid model name" })),
+        )
+            .into_response();
+    }
+    if body.concurrency == 0 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "concurrency must be at least 1" })),
+        )
+            .into_response();
+    }
+
+    let state_for_save = Arc::clone(&state);
+    let model_owned = model.to_string();
+    let concurrency = body.concurrency;
+    let limit = match tokio::task::spawn_blocking(move || {
+        state_for_save.set_model_concurrency_override(&model_owned, concurrency)
+    })
+    .await
+    {
+        Ok(Ok(limit)) => limit,
+        Ok(Err(err)) => {
+            tracing::warn!(model = %model, error = %err, "failed to persist concurrency override");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "failed to persist concurrency overrides" })),
+            )
+                .into_response();
+        }
+        Err(err) => {
+            tracing::warn!(model = %model, error = %err, "concurrency override worker failed");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "failed to persist concurrency overrides" })),
+            )
+                .into_response();
+        }
+    };
+    let backend = state.select_backend(model).map(|b| b.name.clone());
+    let default_concurrency = state.default_concurrency_for(model);
+
+    let actor = actor_subject(&state, &headers);
+    let is_break_glass = actor.is_none() && crate::auth::break_glass_presented(&state, &headers);
+    let actor_label = actor.as_deref().unwrap_or(if is_break_glass {
+        crate::state::BREAK_GLASS_SUBJECT
+    } else {
+        "unknown"
+    });
+    tracing::info!(
+        model = %model,
+        concurrency = limit,
+        actor = %actor_label,
+        "per-model concurrency override updated"
+    );
+    state
+        .audit_async(
+            "model_concurrency_set",
+            &[
+                ("model", model),
+                ("concurrency", &limit.to_string()),
+                ("actor", actor_label),
+            ],
+        )
+        .await;
+
+    Json(json!({
+        "model": model,
+        "backend": backend,
+        "concurrency": limit,
+        "default_concurrency": default_concurrency,
+    }))
+    .into_response()
+}
+
+/// `DELETE /dashboard/api/concurrency/overrides?model=<name>` — removes a
+/// per-model concurrency override at runtime and reverts any live queue for
+/// that model back to its backend default. Requires operator+.
+pub async fn delete_model_concurrency_override(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    Query(query): Query<DeleteConcurrencyOverrideQuery>,
+) -> Response {
+    if let Err(res) = require_operator(&state, &headers) {
+        return res;
+    }
+    let model = query.model.trim();
+    if model.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "model query parameter must not be empty" })),
+        )
+            .into_response();
+    }
+    let state_for_save = Arc::clone(&state);
+    let model_owned = model.to_string();
+    let removed = match tokio::task::spawn_blocking(move || {
+        state_for_save.remove_model_concurrency_override(&model_owned)
+    })
+    .await
+    {
+        Ok(Ok(removed)) => removed,
+        Ok(Err(err)) => {
+            tracing::warn!(model = %model, error = %err, "failed to persist concurrency override removal");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "failed to persist concurrency overrides" })),
+            )
+                .into_response();
+        }
+        Err(err) => {
+            tracing::warn!(model = %model, error = %err, "concurrency override worker failed");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "failed to persist concurrency overrides" })),
+            )
+                .into_response();
+        }
+    };
+    let Some(default_concurrency) = removed else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("no concurrency override for model '{model}'") })),
+        )
+            .into_response();
+    };
+
+    let actor = actor_subject(&state, &headers);
+    let is_break_glass = actor.is_none() && crate::auth::break_glass_presented(&state, &headers);
+    let actor_label = actor.as_deref().unwrap_or(if is_break_glass {
+        crate::state::BREAK_GLASS_SUBJECT
+    } else {
+        "unknown"
+    });
+    tracing::info!(
+        model = %model,
+        reverted_to = default_concurrency,
+        actor = %actor_label,
+        "per-model concurrency override removed"
+    );
+    state
+        .audit_async(
+            "model_concurrency_removed",
+            &[
+                ("model", model),
+                ("default_concurrency", &default_concurrency.to_string()),
+                ("actor", actor_label),
+            ],
+        )
+        .await;
+
+    Json(json!({
+        "removed": true,
+        "model": model,
+        "concurrency": default_concurrency,
+    }))
+    .into_response()
+}
+
 /// Per-queue status and wait-time statistics.
 pub async fn queues(State(state): State<Arc<AppState>>) -> Json<Value> {
     let mut queues = Vec::new();
@@ -1082,6 +1469,7 @@ pub async fn queues(State(state): State<Arc<AppState>>) -> Json<Value> {
         queues.push(json!({
             "backend": stats.backend,
             "model": stats.model,
+            "concurrency": stats.concurrency,
             "waiting": stats.waiting,
             "active": stats.active,
             "enqueued": stats.enqueued,
@@ -1479,6 +1867,24 @@ fn require_admin(state: &AppState, headers: &axum::http::HeaderMap) -> Result<()
         Some(_) => Err((
             StatusCode::FORBIDDEN,
             Json(json!({ "error": "insufficient role: admin required" })),
+        )
+            .into_response()),
+        None => Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "dashboard authentication required" })),
+        )
+            .into_response()),
+    }
+}
+
+/// Operator-or-admin role check (belt-and-suspenders alongside the RBAC middleware).
+#[allow(clippy::result_large_err)]
+fn require_operator(state: &AppState, headers: &axum::http::HeaderMap) -> Result<(), Response> {
+    match crate::auth::authenticated_role(state, headers) {
+        Some(role) if role.can_mutate() => Ok(()),
+        Some(_) => Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "insufficient role: operator or admin required" })),
         )
             .into_response()),
         None => Err((

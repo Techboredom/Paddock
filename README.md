@@ -222,6 +222,8 @@ Everything is configured via environment variables:
 | `PADDOCK_OLLAMA_CONCURRENCY` | unset | Optional per-model concurrency override for the Ollama backend (defaults to `PADDOCK_MODEL_CONCURRENCY`). |
 | `PADDOCK_VLLM_CONCURRENCY` | unset | Optional per-model concurrency override for the vLLM backend (defaults to `PADDOCK_MODEL_CONCURRENCY`). |
 | `PADDOCK_CPP_CONCURRENCY` | unset | Optional per-model concurrency override for the llama.cpp backend (defaults to `PADDOCK_MODEL_CONCURRENCY`). |
+| `PADDOCK_MODEL_CONCURRENCY_OVERRIDES` | unset | Optional comma-separated `model=N` concurrency overrides by exact model name (e.g. `llama3:8b=4,qwen2.5:72b=1`). Takes precedence over per-backend overrides and `PADDOCK_MODEL_CONCURRENCY`. |
+| `PADDOCK_CONCURRENCY_FILE` | unset | Optional JSON file path (e.g. `/var/lib/paddock/concurrency.json`, mode 0600) to persist dashboard/API per-model concurrency overrides across restarts. Unset = in-memory only. Once written, the file supersedes `PADDOCK_MODEL_CONCURRENCY_OVERRIDES` on restart. |
 | `PADDOCK_MAX_QUEUE_PER_MODEL` | `32` | Queue depth per (backend, model) before `503` backpressure. |
 | `PADDOCK_QUEUE_WAIT_TIMEOUT_SECS` | `120` | Max time a request may wait in the queue before `504`. |
 | `PADDOCK_UPSTREAM_TIMEOUT_SECS` | `600` | Idle/read timeout for upstream responses (covers TTFT and gaps between streaming chunks). |
@@ -434,7 +436,10 @@ Verified roles are logged on successful login (`subject`, `email`, `role`).
 
   | Endpoint | Description |
   | --- | --- |
-  | `GET /dashboard/api/queues` | Per-queue stats + totals (waiting, active, enqueued, served, cancelled, avg/max wait). |
+  | `GET /dashboard/api/queues` | Per-queue stats + totals (waiting, active, concurrency limit, enqueued, served, cancelled, avg/max wait). |
+  | `GET /dashboard/api/concurrency` | Global concurrency cap, per-backend defaults, and active per-model overrides (viewer+). |
+  | `PUT /dashboard/api/concurrency/overrides` | Sets or updates a per-model concurrency override at runtime (`{"model", "concurrency"}`), applying immediately to live queues (operator+; persisted when `PADDOCK_CONCURRENCY_FILE` is set). |
+  | `DELETE /dashboard/api/concurrency/overrides?model=<name>` | Removes a per-model override and reverts live queues back to their backend default (operator+; persisted when `PADDOCK_CONCURRENCY_FILE` is set). |
   | `GET /dashboard/api/jobs` | The currently waiting jobs (id, backend, model, age, deadline remaining). |
   | `DELETE /dashboard/api/jobs/{id}` | Cancels a waiting job. The waiting client sees `410` and the queue records the cancellation. Jobs already in flight cannot be cancelled (`404`). |
   | `GET /dashboard/api/usage` | Token counts from queued responses: totals and per-(backend, model) prompt/completion/total tokens. |

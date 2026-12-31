@@ -1,12 +1,14 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use reqwest::Client;
+use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 
 use crate::api_keys::{KeyMode, KeyStore};
 use crate::async_jobs::CompletedJobs;
@@ -358,7 +360,17 @@ pub struct AppState {
     pub default_backend: Option<Arc<Backend>>,
     named_backends: Vec<Arc<Backend>>,
     pub global_sem: Arc<Semaphore>,
+    pub global_concurrency: usize,
     pub model_concurrency: usize,
+    /// Optional file path (`PADDOCK_CONCURRENCY_FILE`) for persisting runtime
+    /// per-model concurrency overrides across restarts.
+    concurrency_file: Option<PathBuf>,
+    /// Serializes disk writes for `concurrency_file` without blocking readers
+    /// or inference queue lookups. Lock ordering:
+    /// `concurrency_persist_lock` → `models` → `model_concurrency_overrides`.
+    concurrency_persist_lock: Mutex<()>,
+    /// Per-model concurrency overrides keyed by exact model name (values ≥ 1).
+    model_concurrency_overrides: Mutex<HashMap<String, usize>>,
     pub max_queue_per_model: usize,
     pub wait_timeout: Duration,
     pub metrics: Arc<Metrics>,
@@ -438,7 +450,13 @@ impl AppState {
             }));
         }
 
-        let global_sem = Arc::new(Semaphore::new(cfg.global_concurrency.max(1)));
+        let users = load_users_store(&cfg)?;
+        let api_keys = load_api_keys_store(&cfg)?;
+        let model_concurrency_overrides = load_concurrency_overrides(&cfg)?;
+        let concurrency_file = cfg.concurrency_file.clone();
+
+        let global_concurrency = cfg.global_concurrency.max(1);
+        let global_sem = Arc::new(Semaphore::new(global_concurrency));
         Ok(Self {
             upstream,
             upstream_max_duration: cfg.upstream_max_duration,
@@ -447,18 +465,22 @@ impl AppState {
             default_backend,
             named_backends,
             global_sem,
+            global_concurrency,
             model_concurrency: default_concurrency,
+            concurrency_file,
+            concurrency_persist_lock: Mutex::new(()),
+            model_concurrency_overrides: Mutex::new(model_concurrency_overrides),
             max_queue_per_model: cfg.max_queue_per_model.max(1),
             wait_timeout: cfg.wait_timeout,
             metrics: Arc::new(Metrics::default()),
-            dashboard_token: cfg.dashboard_token.clone(),
+            dashboard_token: cfg.dashboard_token,
             next_job_id: AtomicU64::new(1),
             pending: Mutex::new(HashMap::new()),
             models: Mutex::new(HashMap::new()),
-            oidc_runtime: cfg.oidc.clone().map(crate::oidc::OidcRuntime::new),
+            oidc_runtime: cfg.oidc.map(crate::oidc::OidcRuntime::new),
             sessions: crate::oidc::SessionStore::default(),
-            users: load_users_store(&cfg)?,
-            api_keys: load_api_keys_store(&cfg)?,
+            users,
+            api_keys,
             async_jobs: Arc::new(CompletedJobs::new(
                 cfg.async_jobs_max,
                 cfg.async_jobs_ttl,
@@ -527,6 +549,133 @@ impl AppState {
         backends
     }
 
+    /// Default concurrency limit for `model` when no per-model override is set:
+    /// the resolved backend's `model_concurrency`, or `self.model_concurrency` if
+    /// no backend currently claims the model.
+    pub fn default_concurrency_for(&self, model: &str) -> usize {
+        self.select_backend(model)
+            .map(|b| b.model_concurrency)
+            .unwrap_or(self.model_concurrency)
+            .max(1)
+    }
+
+    fn backend_default_concurrency(&self, backend_name: &str) -> usize {
+        if let Some(default) = &self.default_backend {
+            if default.name == backend_name {
+                return default.model_concurrency.max(1);
+            }
+        }
+        for backend in &self.named_backends {
+            if backend.name == backend_name {
+                return backend.model_concurrency.max(1);
+            }
+        }
+        self.model_concurrency.max(1)
+    }
+
+    /// Effective concurrency limit for `(backend, model)`: per-model override
+    /// if configured, otherwise the backend's `model_concurrency`, clamped to ≥ 1.
+    pub fn concurrency_for(&self, backend: &Backend, model: &str) -> usize {
+        self.model_concurrency_overrides
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(model)
+            .copied()
+            .unwrap_or(backend.model_concurrency)
+            .max(1)
+    }
+
+    /// Whether runtime per-model concurrency overrides are persisted to disk.
+    pub fn concurrency_persisted(&self) -> bool {
+        self.concurrency_file.is_some()
+    }
+
+    /// Snapshot of all active per-model concurrency overrides.
+    pub fn model_concurrency_overrides(&self) -> HashMap<String, usize> {
+        self.model_concurrency_overrides
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Sets or updates a per-model concurrency override at runtime (clamped to ≥ 1)
+    /// and immediately applies it to any live queue for `model`.
+    ///
+    /// When `PADDOCK_CONCURRENCY_FILE` is configured, the updated override map is
+    /// atomically written to disk before committing in memory; an I/O failure leaves
+    /// in-memory state and live queues unchanged.
+    pub fn set_model_concurrency_override(&self, model: &str, concurrency: usize) -> Result<usize> {
+        let limit = concurrency.max(1);
+        let _persist_guard = self
+            .concurrency_persist_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut candidate = self
+            .model_concurrency_overrides
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        candidate.insert(model.to_string(), limit);
+        if let Some(path) = &self.concurrency_file {
+            save_concurrency_overrides(path, &candidate)?;
+        }
+        let models = self
+            .models
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut overrides = self
+            .model_concurrency_overrides
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *overrides = candidate;
+        for queue in models.values() {
+            if queue.name == model {
+                queue.set_concurrency(limit);
+            }
+        }
+        Ok(limit)
+    }
+
+    /// Removes a per-model concurrency override at runtime and reverts any live
+    /// queue for `model` back to its backend default. Returns `Ok(Some(new_default))`
+    /// if an override existed, `Ok(None)` if `model` had no override, or `Err` if
+    /// persistence failed (leaving state unchanged).
+    pub fn remove_model_concurrency_override(&self, model: &str) -> Result<Option<usize>> {
+        let _persist_guard = self
+            .concurrency_persist_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut candidate = self
+            .model_concurrency_overrides
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if candidate.remove(model).is_none() {
+            return Ok(None);
+        }
+        if let Some(path) = &self.concurrency_file {
+            save_concurrency_overrides(path, &candidate)?;
+        }
+        let models = self
+            .models
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut overrides = self
+            .model_concurrency_overrides
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *overrides = candidate;
+        for queue in models.values() {
+            if queue.name == model {
+                let fallback = self.backend_default_concurrency(&queue.backend);
+                queue.set_concurrency(fallback);
+            }
+        }
+        drop(overrides);
+        drop(models);
+        Ok(Some(self.default_concurrency_for(model)))
+    }
+
     /// Returns the FIFO queue for `(backend, model)`, creating it (and its
     /// dispatcher task) on first use.
     ///
@@ -575,7 +724,7 @@ impl AppState {
         let queue = Arc::new(ModelQueue::new(
             model.to_string(),
             backend.name.clone(),
-            backend.model_concurrency.max(1),
+            self.concurrency_for(backend, model),
         ));
         spawn_dispatcher(Arc::clone(self), Arc::clone(&queue));
         models.insert(key, Arc::clone(&queue));
@@ -590,7 +739,7 @@ impl AppState {
         let queue = Arc::new(ModelQueue::new(
             model.to_string(),
             backend.name.clone(),
-            backend.model_concurrency.max(1),
+            self.concurrency_for(backend, model),
         ));
         spawn_dispatcher(Arc::clone(self), Arc::clone(&queue));
         queue
@@ -742,6 +891,142 @@ fn load_users_store(cfg: &Config) -> Result<Option<Arc<UsersFile>>> {
     Ok(Some(Arc::new(store)))
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+struct ConcurrencyFileDisk {
+    version: u32,
+    overrides: BTreeMap<String, usize>,
+}
+
+/// Loads initial per-model concurrency overrides.
+///
+/// - When `PADDOCK_CONCURRENCY_FILE` is unset: uses `cfg.model_concurrency_overrides`.
+/// - When set and the file does not exist (or is empty): seeds from
+///   `cfg.model_concurrency_overrides` (file is created on the first runtime mutation).
+/// - When set and the file exists with data: the file is the source of truth
+///   (so overrides edited or deleted via the UI stay persisted across restarts).
+///   Corrupt or unsupported-version files fail fast at startup.
+fn load_concurrency_overrides(cfg: &Config) -> Result<HashMap<String, usize>> {
+    let env_overrides: HashMap<String, usize> = cfg
+        .model_concurrency_overrides
+        .iter()
+        .map(|(model, &limit)| (model.clone(), limit.max(1)))
+        .collect();
+    let Some(path) = cfg.concurrency_file.as_ref() else {
+        return Ok(env_overrides);
+    };
+    if !path.exists() {
+        tracing::info!(
+            path = %path.display(),
+            seeded = env_overrides.len(),
+            "concurrency overrides file not found yet; using startup env overrides until first save"
+        );
+        return Ok(env_overrides);
+    }
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("failed to read concurrency file {}", path.display()))?;
+    if raw.trim().is_empty() {
+        return Ok(env_overrides);
+    }
+    let disk: ConcurrencyFileDisk = serde_json::from_str(&raw)
+        .with_context(|| format!("concurrency file {} is corrupt", path.display()))?;
+    if disk.version != 1 {
+        bail!(
+            "concurrency file version {} is unsupported (expected 1)",
+            disk.version
+        );
+    }
+    let mut loaded = HashMap::with_capacity(disk.overrides.len());
+    for (model, limit) in disk.overrides {
+        let trimmed = model.trim();
+        if trimmed.is_empty()
+            || trimmed != model
+            || model.len() > crate::proxy::MAX_MODEL_NAME_LEN
+            || model.chars().any(|c| c.is_control())
+        {
+            bail!(
+                "invalid model name {model:?} in concurrency file {}",
+                path.display()
+            );
+        }
+        if limit == 0 {
+            bail!(
+                "invalid concurrency 0 for model {model:?} in concurrency file {}",
+                path.display()
+            );
+        }
+        loaded.insert(model, limit);
+    }
+    if !env_overrides.is_empty() {
+        tracing::info!(
+            path = %path.display(),
+            overrides = loaded.len(),
+            "concurrency overrides loaded from persisted file (superseding PADDOCK_MODEL_CONCURRENCY_OVERRIDES)"
+        );
+    } else {
+        tracing::info!(
+            path = %path.display(),
+            overrides = loaded.len(),
+            "concurrency overrides file loaded"
+        );
+    }
+    Ok(loaded)
+}
+
+/// Persists per-model concurrency overrides atomically (`*.tmp` → fsync → rename, mode `0600`).
+fn save_concurrency_overrides(path: &Path, overrides: &HashMap<String, usize>) -> Result<()> {
+    let sorted: BTreeMap<String, usize> = overrides
+        .iter()
+        .map(|(k, &v)| (k.clone(), v.max(1)))
+        .collect();
+    let raw = serde_json::to_string_pretty(&ConcurrencyFileDisk {
+        version: 1,
+        overrides: sorted,
+    })?;
+    let mut suffix_bytes = [0u8; 4];
+    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut suffix_bytes);
+    let suffix = hex::encode(suffix_bytes);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("concurrency.json");
+    let tmp = path.with_file_name(format!(".{file_name}.{suffix}.tmp"));
+    let write_res = (|| -> Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts
+            .open(&tmp)
+            .with_context(|| format!("failed to open {}", tmp.display()))?;
+        use std::io::Write;
+        file.write_all(raw.as_bytes())
+            .with_context(|| format!("failed to write {}", tmp.display()))?;
+        file.sync_all()
+            .with_context(|| format!("failed to fsync {}", tmp.display()))?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("failed to rename {} into place", tmp.display()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = std::fs::metadata(path)?;
+        if meta.permissions().mode() & 0o777 != 0o600 {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -784,5 +1069,122 @@ mod tests {
         let per = metrics.per_user_tokens.lock().unwrap();
         assert_eq!(per.len(), 1, "single bucket retained");
         assert_eq!(metrics.evicted_buckets(), 0, "no eviction for same-subject repeat");
+    }
+
+    fn test_state_config(concurrency_file: Option<PathBuf>) -> Config {
+        Config {
+            listen: "127.0.0.1:0".into(),
+            upstream_url: Some("http://127.0.0.1:11434".into()),
+            vllm_url: None,
+            vllm_models: Vec::new(),
+            cpp_url: None,
+            cpp_models: Vec::new(),
+            global_concurrency: 4,
+            model_concurrency: 1,
+            ollama_concurrency: None,
+            vllm_concurrency: None,
+            cpp_concurrency: None,
+            model_concurrency_overrides: HashMap::new(),
+            concurrency_file,
+            max_queue_per_model: 16,
+            wait_timeout: Duration::from_secs(30),
+            upstream_timeout: Duration::from_secs(30),
+            upstream_max_duration: None,
+            allow_admin_passthrough: false,
+            require_inference_auth: false,
+            dashboard_token: None,
+            oidc: None,
+            users_file: None,
+            api_keys: crate::config::ApiKeysConfig {
+                file: PathBuf::from("/tmp/paddock-state-test-keys.json"),
+                master_key: None,
+                file_key: None,
+                dev_mode: true,
+            },
+            async_jobs_ttl: Duration::from_secs(600),
+            async_jobs_max: 512,
+            async_jobs_max_body_bytes: 16 * 1024 * 1024,
+            async_jobs_max_total_bytes: 128 * 1024 * 1024,
+            local_session_ttl_secs: 8 * 60 * 60,
+            audit_file: None,
+            audit_file_max_bytes: 5 * 1024 * 1024,
+        }
+    }
+
+    #[test]
+    fn concurrency_file_persists_overrides_and_removals_across_restarts() {
+        let dir = std::env::temp_dir().join(format!(
+            "paddock-concurrency-persist-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("concurrency.json");
+
+        // Boot 1: file missing → seeded from env overrides.
+        let mut cfg = test_state_config(Some(file.clone()));
+        cfg.model_concurrency_overrides.insert("seed:8b".into(), 2);
+        cfg.model_concurrency_overrides.insert("drop:70b".into(), 1);
+        let state1 = AppState::new(cfg.clone()).unwrap();
+        assert!(state1.concurrency_persisted());
+        assert_eq!(state1.model_concurrency_overrides().get("seed:8b"), Some(&2));
+        assert_eq!(state1.model_concurrency_overrides().get("drop:70b"), Some(&1));
+
+        // Mutate at runtime: update seed:8b, add runtime:14b, remove drop:70b.
+        assert_eq!(state1.set_model_concurrency_override("seed:8b", 4).unwrap(), 4);
+        assert_eq!(state1.set_model_concurrency_override("runtime:14b", 3).unwrap(), 3);
+        assert_eq!(state1.remove_model_concurrency_override("drop:70b").unwrap(), Some(1));
+        assert!(file.exists(), "file created on first mutation");
+
+        // Boot 2 with the same startup env: persisted file supersedes env (no zombie drop:70b).
+        let state2 = AppState::new(cfg).unwrap();
+        let loaded = state2.model_concurrency_overrides();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded.get("seed:8b"), Some(&4));
+        assert_eq!(loaded.get("runtime:14b"), Some(&3));
+        assert!(!loaded.contains_key("drop:70b"), "removed override must not reappear");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrency_file_rejects_corrupt_or_invalid_files_on_startup() {
+        let dir = std::env::temp_dir().join(format!(
+            "paddock-concurrency-corrupt-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("concurrency.json");
+
+        std::fs::write(&file, "{not json").unwrap();
+        assert!(AppState::new(test_state_config(Some(file.clone()))).is_err());
+
+        std::fs::write(&file, r#"{"version": 2, "overrides": {}}"#).unwrap();
+        assert!(AppState::new(test_state_config(Some(file.clone()))).is_err());
+
+        std::fs::write(&file, r#"{"version": 1, "overrides": {"llama3:8b": 0}}"#).unwrap();
+        assert!(AppState::new(test_state_config(Some(file.clone()))).is_err());
+
+        std::fs::write(&file, r#"{"version": 1, "overrides": {"": 2}}"#).unwrap();
+        assert!(AppState::new(test_state_config(Some(file.clone()))).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrency_file_write_failure_leaves_memory_unchanged() {
+        let missing_dir = std::env::temp_dir().join(format!(
+            "paddock-concurrency-missing-parent-{}/nested/concurrency.json",
+            std::process::id()
+        ));
+        let mut cfg = test_state_config(Some(missing_dir));
+        cfg.model_concurrency_overrides.insert("seed:8b".into(), 2);
+        let state = AppState::new(cfg).unwrap();
+
+        assert!(state.set_model_concurrency_override("seed:8b", 5).is_err());
+        assert_eq!(state.model_concurrency_overrides().get("seed:8b"), Some(&2));
+        assert!(state.remove_model_concurrency_override("seed:8b").is_err());
+        assert_eq!(state.model_concurrency_overrides().get("seed:8b"), Some(&2));
     }
 }
