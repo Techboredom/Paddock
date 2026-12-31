@@ -129,8 +129,17 @@ fn required_role(path: &str, method: &Method) -> Role {
         || path == "/dashboard/api/me"
         || path == "/dashboard/api/me/password"
         || path == "/dashboard/api/backends"
+        || path == "/dashboard/api/concurrency"
     {
         return Role::Viewer;
+    }
+    // Per-model concurrency overrides — operator+ to mutate, viewer+ to inspect.
+    if path == "/dashboard/api/concurrency/overrides" {
+        return if matches!(*method, Method::PUT | Method::DELETE) {
+            Role::Operator
+        } else {
+            Role::Viewer
+        };
     }
     // Admin-only read.
     if path == "/dashboard/api/usage/users" {

@@ -31,6 +31,14 @@ pub struct Config {
     pub ollama_concurrency: Option<usize>,
     pub vllm_concurrency: Option<usize>,
     pub cpp_concurrency: Option<usize>,
+    /// Optional per-model concurrency overrides keyed by exact model name
+    /// (`PADDOCK_MODEL_CONCURRENCY_OVERRIDES`, e.g. `llama3:8b=4,qwen2.5:72b=1`).
+    /// Takes precedence over per-backend overrides and `model_concurrency`.
+    pub model_concurrency_overrides: HashMap<String, usize>,
+    /// Optional JSON file path (`PADDOCK_CONCURRENCY_FILE`) for persisting
+    /// runtime per-model concurrency overrides across restarts. `None` =
+    /// in-memory only. Recommended production path: `/var/lib/paddock/concurrency.json`.
+    pub concurrency_file: Option<PathBuf>,
     /// Maximum number of waiting requests per (backend, model) before new ones are rejected (503).
     pub max_queue_per_model: usize,
     /// Maximum time a request may wait in the queue before being rejected (504).
@@ -185,6 +193,8 @@ impl Config {
             ollama_concurrency: env_opt_usize("PADDOCK_OLLAMA_CONCURRENCY"),
             vllm_concurrency: env_opt_usize("PADDOCK_VLLM_CONCURRENCY"),
             cpp_concurrency: env_opt_usize("PADDOCK_CPP_CONCURRENCY"),
+            model_concurrency_overrides: read_model_concurrency_overrides()?,
+            concurrency_file: env_opt_str("PADDOCK_CONCURRENCY_FILE", None).map(PathBuf::from),
             max_queue_per_model: env_usize(
                 "PADDOCK_MAX_QUEUE_PER_MODEL",
                 Some("PADDOK_MAX_QUEUE_PER_MODEL"),
@@ -344,6 +354,50 @@ fn env_opt_usize(key: &str) -> Option<usize> {
     env_opt_str(key, None)
         .and_then(|raw| raw.trim().parse::<usize>().ok())
         .map(|value| value.max(1))
+}
+
+/// Parses `PADDOCK_MODEL_CONCURRENCY_OVERRIDES` (`model=N,model2=M`).
+///
+/// Splits on the last `=` in each comma-separated entry so model names with
+/// colons (e.g. `llama3:8b`) or slashes (e.g. `Qwen/Qwen2.5-32B`) work cleanly.
+/// Empty entries are skipped; malformed, duplicate, or non-positive entries
+/// fail fast at startup.
+pub(crate) fn parse_model_concurrency_overrides(raw: &str) -> Result<HashMap<String, usize>> {
+    let mut overrides = HashMap::new();
+    for entry in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let Some((model, limit_str)) = entry.rsplit_once('=') else {
+            bail!(
+                "invalid PADDOCK_MODEL_CONCURRENCY_OVERRIDES entry {entry:?}: expected 'model=N'"
+            );
+        };
+        let model = model.trim();
+        if model.is_empty() {
+            bail!(
+                "invalid PADDOCK_MODEL_CONCURRENCY_OVERRIDES entry {entry:?}: model name must not be empty"
+            );
+        }
+        let limit: usize = limit_str.trim().parse().map_err(|_| {
+            anyhow::anyhow!(
+                "invalid PADDOCK_MODEL_CONCURRENCY_OVERRIDES entry {entry:?}: concurrency must be a positive integer"
+            )
+        })?;
+        if limit == 0 {
+            bail!(
+                "invalid PADDOCK_MODEL_CONCURRENCY_OVERRIDES entry {entry:?}: concurrency must be at least 1"
+            );
+        }
+        if overrides.insert(model.to_string(), limit).is_some() {
+            bail!("duplicate model '{model}' in PADDOCK_MODEL_CONCURRENCY_OVERRIDES");
+        }
+    }
+    Ok(overrides)
+}
+
+fn read_model_concurrency_overrides() -> Result<HashMap<String, usize>> {
+    match env_opt_str("PADDOCK_MODEL_CONCURRENCY_OVERRIDES", None) {
+        Some(raw) => parse_model_concurrency_overrides(&raw),
+        None => Ok(HashMap::new()),
+    }
 }
 
 /// Reads an optional seconds env var; `None` if unset, unparseable, or `0`.
@@ -530,6 +584,8 @@ mod tests {
             ollama_concurrency: None,
             vllm_concurrency: None,
             cpp_concurrency: None,
+            model_concurrency_overrides: HashMap::new(),
+            concurrency_file: None,
             max_queue_per_model: 32,
             wait_timeout: Duration::from_secs(120),
             upstream_timeout: Duration::from_secs(600),
@@ -708,5 +764,31 @@ mod tests {
 
         cfg.dashboard_token = Some("valid-token-123456".into());
         assert!(validate_dashboard_token(&cfg).is_ok());
+    }
+
+    #[test]
+    fn model_concurrency_overrides_parses_valid_entries() {
+        assert!(parse_model_concurrency_overrides("").unwrap().is_empty());
+        assert!(parse_model_concurrency_overrides(" , , ").unwrap().is_empty());
+
+        let parsed = parse_model_concurrency_overrides(
+            " llama3:8b = 4 , Qwen/Qwen2.5-32B-Instruct=2,,deepseek-r1:14b=1, ",
+        )
+        .unwrap();
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed.get("llama3:8b"), Some(&4));
+        assert_eq!(parsed.get("Qwen/Qwen2.5-32B-Instruct"), Some(&2));
+        assert_eq!(parsed.get("deepseek-r1:14b"), Some(&1));
+    }
+
+    #[test]
+    fn model_concurrency_overrides_rejects_invalid_entries() {
+        assert!(parse_model_concurrency_overrides("llama3:8b").is_err());
+        assert!(parse_model_concurrency_overrides("=2").is_err());
+        assert!(parse_model_concurrency_overrides(" = 2").is_err());
+        assert!(parse_model_concurrency_overrides("llama3:8b=0").is_err());
+        assert!(parse_model_concurrency_overrides("llama3:8b=-1").is_err());
+        assert!(parse_model_concurrency_overrides("llama3:8b=two").is_err());
+        assert!(parse_model_concurrency_overrides("llama3:8b=2,llama3:8b=4").is_err());
     }
 }

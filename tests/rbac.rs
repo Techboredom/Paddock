@@ -53,6 +53,8 @@ fn local_config(addr: SocketAddr, users_file: PathBuf) -> Config {
         ollama_concurrency: None,
         vllm_concurrency: None,
         cpp_concurrency: None,
+        model_concurrency_overrides: std::collections::HashMap::new(),
+        concurrency_file: None,
         max_queue_per_model: 16,
         wait_timeout: Duration::from_secs(30),
         upstream_timeout: Duration::from_secs(30),
@@ -405,4 +407,63 @@ async fn oidc_viewer_is_blocked_from_sessions_view_but_can_read_queues() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrency_overrides_rbac_allows_viewer_read_and_operator_write() {
+    let (app, admin_cookie, _tmp) = spawn_local("concurrency-rbac").await;
+    create_user(app.clone(), &admin_cookie, "viewer-1", "viewer").await;
+    create_user(app.clone(), &admin_cookie, "operator-1", "operator").await;
+    let viewer_cookie = login_cookie(app.clone(), "viewer-1").await;
+    let operator_cookie = login_cookie(app.clone(), "operator-1").await;
+
+    // Viewer can read /dashboard/api/concurrency.
+    let (status, _, _) = send(
+        app.clone(),
+        get_with_cookie("/dashboard/api/concurrency", &viewer_cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "viewer can read concurrency config");
+
+    // Viewer is forbidden from PUT and DELETE overrides.
+    let viewer_put = Request::builder()
+        .method(Method::PUT)
+        .uri("/dashboard/api/concurrency/overrides")
+        .header("cookie", viewer_cookie.clone())
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"model":"llama3:8b","concurrency":3}"#))
+        .unwrap();
+    let (status, _, _) = send(app.clone(), viewer_put).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "viewer blocked from PUT override");
+
+    let (status, _, _) = send(
+        app.clone(),
+        delete_with_cookie(
+            "/dashboard/api/concurrency/overrides?model=llama3%3A8b",
+            &viewer_cookie,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "viewer blocked from DELETE override");
+
+    // Operator can PUT and DELETE overrides.
+    let op_put = Request::builder()
+        .method(Method::PUT)
+        .uri("/dashboard/api/concurrency/overrides")
+        .header("cookie", operator_cookie.clone())
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"model":"llama3:8b","concurrency":3}"#))
+        .unwrap();
+    let (status, _, _) = send(app.clone(), op_put).await;
+    assert_eq!(status, StatusCode::OK, "operator can PUT override");
+
+    let (status, _, _) = send(
+        app.clone(),
+        delete_with_cookie(
+            "/dashboard/api/concurrency/overrides?model=llama3%3A8b",
+            &operator_cookie,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "operator can DELETE override");
 }

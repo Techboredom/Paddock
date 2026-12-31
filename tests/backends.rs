@@ -102,6 +102,8 @@ fn test_config(ollama_addr: SocketAddr) -> Config {
         ollama_concurrency: None,
         vllm_concurrency: None,
         cpp_concurrency: None,
+        model_concurrency_overrides: std::collections::HashMap::new(),
+        concurrency_file: None,
         max_queue_per_model: 8,
         wait_timeout: Duration::from_secs(30),
         upstream_timeout: Duration::from_secs(30),

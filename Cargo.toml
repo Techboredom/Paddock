@@ -1,6 +1,6 @@
 [package]
 name = "paddock"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.88"
 description = "A request-queueing reverse proxy for Ollama, vLLM and llama.cpp that smooths out bursts of concurrent LLM requests"

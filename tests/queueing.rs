@@ -66,6 +66,8 @@ fn test_config(addr: SocketAddr, global: usize, model: usize, max_queue: usize) 
         ollama_concurrency: None,
         vllm_concurrency: None,
         cpp_concurrency: None,
+        model_concurrency_overrides: std::collections::HashMap::new(),
+        concurrency_file: None,
         max_queue_per_model: max_queue,
         wait_timeout: Duration::from_secs(30),
         upstream_timeout: Duration::from_secs(30),
@@ -244,5 +246,201 @@ async fn client_disconnect_while_waiting_in_queue_does_not_forward_upstream() {
         queues[0].stats().served,
         1,
         "disconnected client's job must not be forwarded upstream"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn per_model_concurrency_override_allows_different_limits_on_same_backend() {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    let per_model_inflight: Arc<Mutex<HashMap<String, isize>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let per_model_peak: Arc<Mutex<HashMap<String, isize>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+
+    let inflight_map = per_model_inflight.clone();
+    let peak_map = per_model_peak.clone();
+    let mock = Router::new().route(
+        "/api/chat",
+        post(move |body: axum::body::Bytes| {
+            let inflight_map = inflight_map.clone();
+            let peak_map = peak_map.clone();
+            async move {
+                let parsed: serde_json::Value =
+                    serde_json::from_slice(&body).expect("json body");
+                let model = parsed["model"].as_str().unwrap_or("unknown").to_string();
+                {
+                    let mut inflight = inflight_map.lock().unwrap();
+                    let now = *inflight.entry(model.clone()).and_modify(|v| *v += 1).or_insert(1);
+                    let mut peaks = peak_map.lock().unwrap();
+                    peaks
+                        .entry(model.clone())
+                        .and_modify(|p| *p = (*p).max(now))
+                        .or_insert(now);
+                }
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                {
+                    let mut inflight = inflight_map.lock().unwrap();
+                    if let Some(v) = inflight.get_mut(&model) {
+                        *v -= 1;
+                    }
+                }
+                Json(json!({ "model": model, "done": true }))
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock listener");
+    let addr = listener.local_addr().expect("mock listener address");
+    tokio::spawn(async move {
+        axum::serve(listener, mock).await.expect("mock serves");
+    });
+
+    // Global cap 6, backend override 1, per-model override raises `fast:8b` to 3
+    // while leaving `heavy:70b` at 1.
+    let mut cfg = test_config(addr, 6, 1, 16);
+    cfg.ollama_concurrency = Some(1);
+    cfg.model_concurrency_overrides.insert("fast:8b".into(), 3);
+
+    let state = Arc::new(AppState::new(cfg).unwrap());
+    let app = build_router(state);
+
+    let fast_payload = json!({ "model": "fast:8b", "messages": [], "stream": false }).to_string();
+    let heavy_payload = json!({ "model": "heavy:70b", "messages": [], "stream": false }).to_string();
+
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        handles.push(tokio::spawn(send_request(app.clone(), fast_payload.clone())));
+    }
+    for _ in 0..3 {
+        handles.push(tokio::spawn(send_request(app.clone(), heavy_payload.clone())));
+    }
+    for handle in handles {
+        let (status, _) = handle.await.unwrap();
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    let peaks = per_model_peak.lock().unwrap();
+    let fast_peak = *peaks.get("fast:8b").unwrap_or(&0);
+    let heavy_peak = *peaks.get("heavy:70b").unwrap_or(&0);
+    assert!(
+        (2..=3).contains(&fast_peak),
+        "fast:8b override should run concurrently up to 3, got peak {fast_peak}"
+    );
+    assert_eq!(
+        heavy_peak, 1,
+        "heavy:70b without override must remain serialized at 1, got peak {heavy_peak}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn per_model_concurrency_override_beats_backend_override_when_stricter() {
+    let inflight = Arc::new(AtomicIsize::new(0));
+    let peak = Arc::new(AtomicIsize::new(0));
+    let addr = spawn_mock(inflight.clone(), peak.clone(), Duration::from_millis(80)).await;
+
+    // Backend allows 4 concurrent requests per model, but `heavy:70b` is overridden to 1.
+    let mut cfg = test_config(addr, 4, 2, 16);
+    cfg.ollama_concurrency = Some(4);
+    cfg.model_concurrency_overrides
+        .insert("heavy:70b".into(), 1);
+
+    let state = Arc::new(AppState::new(cfg).unwrap());
+    let app = build_router(state);
+    let payload = json!({ "model": "heavy:70b", "messages": [], "stream": false }).to_string();
+
+    let handles: Vec<_> = (0..3)
+        .map(|_| tokio::spawn(send_request(app.clone(), payload.clone())))
+        .collect();
+    for handle in handles {
+        let (status, _) = handle.await.unwrap();
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    assert_eq!(
+        peak.load(Ordering::SeqCst),
+        1,
+        "per-model override of 1 must beat backend concurrency of 4"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn per_model_concurrency_override_still_respects_global_cap() {
+    let inflight = Arc::new(AtomicIsize::new(0));
+    let peak = Arc::new(AtomicIsize::new(0));
+    let addr = spawn_mock(inflight.clone(), peak.clone(), Duration::from_millis(80)).await;
+
+    // Model override is 5, but global cap is 2.
+    let mut cfg = test_config(addr, 2, 1, 16);
+    cfg.model_concurrency_overrides.insert("fast:8b".into(), 5);
+
+    let state = Arc::new(AppState::new(cfg).unwrap());
+    let app = build_router(state);
+    let payload = json!({ "model": "fast:8b", "messages": [], "stream": false }).to_string();
+
+    let handles: Vec<_> = (0..4)
+        .map(|_| tokio::spawn(send_request(app.clone(), payload.clone())))
+        .collect();
+    for handle in handles {
+        let (status, _) = handle.await.unwrap();
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    assert!(
+        peak.load(Ordering::SeqCst) <= 2,
+        "global concurrency cap of 2 must still hold, got peak {}",
+        peak.load(Ordering::SeqCst)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runtime_concurrency_override_updates_existing_queue_immediately() {
+    let inflight = Arc::new(AtomicIsize::new(0));
+    let peak = Arc::new(AtomicIsize::new(0));
+    let addr = spawn_mock(inflight.clone(), peak.clone(), Duration::from_millis(120)).await;
+
+    // Start at model_concurrency = 1, global = 4.
+    let state = Arc::new(AppState::new(test_config(addr, 4, 1, 16)).unwrap());
+    let app = build_router(Arc::clone(&state));
+    let payload = json!({ "model": "live:8b", "messages": [], "stream": false }).to_string();
+
+    // First wave: 2 concurrent requests are serialized (peak == 1).
+    let a = tokio::spawn(send_request(app.clone(), payload.clone()));
+    let b = tokio::spawn(send_request(app.clone(), payload.clone()));
+    assert_eq!(a.await.unwrap().0, StatusCode::OK);
+    assert_eq!(b.await.unwrap().0, StatusCode::OK);
+    assert_eq!(peak.load(Ordering::SeqCst), 1);
+
+    // Raise override at runtime to 3 while queue already exists.
+    state.set_model_concurrency_override("live:8b", 3).unwrap();
+    peak.store(0, Ordering::SeqCst);
+
+    let handles: Vec<_> = (0..3)
+        .map(|_| tokio::spawn(send_request(app.clone(), payload.clone())))
+        .collect();
+    for h in handles {
+        assert_eq!(h.await.unwrap().0, StatusCode::OK);
+    }
+    let raised_peak = peak.load(Ordering::SeqCst);
+    assert!(
+        (2..=3).contains(&raised_peak),
+        "raising runtime override must take effect on existing queue, got peak {raised_peak}"
+    );
+
+    // Remove override: reverts back to 1.
+    assert_eq!(state.remove_model_concurrency_override("live:8b").unwrap(), Some(1));
+    peak.store(0, Ordering::SeqCst);
+
+    let c = tokio::spawn(send_request(app.clone(), payload.clone()));
+    let d = tokio::spawn(send_request(app.clone(), payload));
+    assert_eq!(c.await.unwrap().0, StatusCode::OK);
+    assert_eq!(d.await.unwrap().0, StatusCode::OK);
+    assert_eq!(
+        peak.load(Ordering::SeqCst),
+        1,
+        "removing runtime override must revert existing queue back to default 1"
     );
 }

@@ -56,7 +56,7 @@ use std::sync::Arc;
 
 use axum::http::Method;
 use axum::middleware;
-use axum::routing::{delete, get, patch, post};
+use axum::routing::{delete, get, patch, post, put};
 use axum::Router;
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::limit::RequestBodyLimitLayer;
@@ -114,6 +114,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/dashboard/api/me", get(dashboard::me))
         .route("/dashboard/api/me/password", post(dashboard::me_change_password))
         .route("/dashboard/api/backends", get(dashboard::backends_status))
+        .route("/dashboard/api/concurrency", get(dashboard::concurrency_status))
+        .route(
+            "/dashboard/api/concurrency/overrides",
+            put(dashboard::set_model_concurrency_override)
+                .delete(dashboard::delete_model_concurrency_override),
+        )
         .route("/dashboard/api/queues", get(dashboard::queues))
         .route("/dashboard/api/jobs", get(dashboard::jobs))
         .route("/dashboard/api/jobs/{id}", delete(dashboard::cancel_job))
